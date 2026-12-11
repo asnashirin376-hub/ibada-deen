@@ -121,9 +121,80 @@
     <!-- Tab 5: Masjid Locator -->
     <section id="tab-masjid" class="tab-view-container hidden">
       <!-- Injected by MasjidTab -->
-      <div id="masjid-map" style="height: 400px;" class="rounded-2xl shadow-md border dark:border-slate-800"></div>
     </section>
   </main>
+
+  <!-- Global Toast Notification -->
+  <div
+    id="app-toast"
+    class="fixed top-20 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-2xl bg-slate-900/95 text-white text-xs font-bold shadow-xl border border-emerald-500/40 backdrop-blur-md transition-all duration-200 translate-y-20 opacity-0 pointer-events-none"
+  >
+    <span id="toast-message"></span>
+  </div>
+
+  <!-- Location Selector Modal -->
+  <div id="modal-location-selector" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-sm">
+    <div class="w-full max-w-md bg-white dark:bg-slate-900 rounded-3xl p-5 border border-slate-200 dark:border-slate-700 shadow-2xl space-y-4">
+      <div class="flex items-center justify-between">
+        <h3 class="text-base font-bold text-slate-800 dark:text-slate-100">Select Location</h3>
+        <button id="btn-close-loc-modal" type="button" aria-label="Close location selector" class="p-2 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition">
+          <i data-lucide="x" class="w-4 h-4"></i>
+        </button>
+      </div>
+      <button id="btn-loc-detect-gps" type="button" class="w-full py-2.5 px-4 rounded-xl bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-bold flex items-center justify-center gap-2 transition">
+        <i data-lucide="crosshair" class="w-4 h-4"></i>
+        Detect My GPS Location
+      </button>
+      <div id="modal-popular-cities-list" class="max-h-72 overflow-y-auto space-y-2 pr-1"></div>
+    </div>
+  </div>
+
+  <!-- Notification Settings Modal -->
+  <div id="modal-notification-settings" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-sm">
+    <div class="w-full max-w-md bg-white dark:bg-slate-900 rounded-3xl p-5 border border-slate-200 dark:border-slate-700 shadow-2xl space-y-4">
+      <div class="flex items-center justify-between">
+        <div>
+          <h3 class="text-base font-bold text-slate-800 dark:text-slate-100">Prayer & Dhikr Reminders</h3>
+          <p id="notif-permission-status" class="text-[11px] font-bold text-amber-600">Checking permissions...</p>
+        </div>
+        <button id="btn-close-notif-modal" type="button" aria-label="Close reminders modal" class="p-2 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition">
+          <i data-lucide="x" class="w-4 h-4"></i>
+        </button>
+      </div>
+
+      <label class="flex items-center justify-between p-3 rounded-2xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 cursor-pointer">
+        <span class="text-xs font-bold text-slate-700 dark:text-slate-200">Enable Daily Reminders</span>
+        <input id="toggle-master-notifications" type="checkbox" class="w-4 h-4 accent-emerald-600" />
+      </label>
+
+      <div class="grid grid-cols-2 gap-2 text-xs">
+        <label class="flex items-center gap-2 p-2 rounded-xl bg-slate-50 dark:bg-slate-800"><input id="notif-fajr" type="checkbox" class="accent-emerald-600" /> Fajr</label>
+        <label class="flex items-center gap-2 p-2 rounded-xl bg-slate-50 dark:bg-slate-800"><input id="notif-dhuhr" type="checkbox" class="accent-emerald-600" /> Dhuhr</label>
+        <label class="flex items-center gap-2 p-2 rounded-xl bg-slate-50 dark:bg-slate-800"><input id="notif-asr" type="checkbox" class="accent-emerald-600" /> Asr</label>
+        <label class="flex items-center gap-2 p-2 rounded-xl bg-slate-50 dark:bg-slate-800"><input id="notif-maghrib" type="checkbox" class="accent-emerald-600" /> Maghrib</label>
+        <label class="flex items-center gap-2 p-2 rounded-xl bg-slate-50 dark:bg-slate-800"><input id="notif-isha" type="checkbox" class="accent-emerald-600" /> Isha</label>
+      </div>
+
+      <div class="space-y-2 text-xs">
+        <div class="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800">
+          <label class="flex items-center gap-2 font-semibold"><input id="notif-morning-dhikr" type="checkbox" class="accent-emerald-600" /> Morning Adhkar</label>
+          <input id="notif-morning-time" type="time" value="06:30" class="px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700" />
+        </div>
+        <div class="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800">
+          <label class="flex items-center gap-2 font-semibold"><input id="notif-evening-dhikr" type="checkbox" class="accent-emerald-600" /> Evening Adhkar</label>
+          <input id="notif-evening-time" type="time" value="17:30" class="px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700" />
+        </div>
+      </div>
+
+      <div class="flex items-center justify-between gap-2 pt-1">
+        <button id="btn-test-notification" type="button" class="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 transition">Test Alert</button>
+        <button id="btn-save-notifications" type="button" class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition">Save Settings</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Floating Ask AI Button & Islamic AI Companion Modal -->
+  <div id="ai-companion-root"></div>
 
   <!-- Global Floating Audio Player Bar (for Quran recitations) -->
   <div

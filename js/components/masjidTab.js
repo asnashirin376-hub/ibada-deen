@@ -1,8 +1,10 @@
 // Masjid Locator Component
-// Interactive Leaflet Map integration to find and navigate to nearest Masjids/Mosques
-// Live GPS tracking via navigator.geolocation.watchPosition
+// Interactive Leaflet Map + OpenStreetMap Overpass API to find & navigate to nearby Masjids within 5km
 import { searchNearbyMasjids, getDirectionsUrl } from "../services/mosqueFinder.js";
 import { Storage } from "../services/storage.js";
+import { escapeHtml, isValidLatLng } from "../utils/sanitize.js";
+
+const SEARCH_RADIUS_KM = 5;
 
 export class MasjidTab {
   constructor(app) {
@@ -10,172 +12,499 @@ export class MasjidTab {
     this.container = document.getElementById("tab-masjid");
     this.map = null;
     this.userMarker = null;
-    this.mosqueMarkers = [];
-    this.masjids = [];
-    this.searchRadiusKm = 5;
-    this.isLoading = false;
-    // GPS tracking state
-    this.watchId = null;
-    this.gpsLat = null;
-    this.gpsLng = null;
-    this.gpsAccuracy = null;
     this.accuracyCircle = null;
-    this.isGpsActive = false;
+    this.mosqueMarkers = new Map();
+    this.masjids = [];
+    this.activeLat = null;
+    this.activeLng = null;
+    this.gpsAccuracy = null;
+    this.isGpsLive = false;
+    this.isLoadingGps = false;
+    this.isLoadingMasjids = false;
+    this.alertMessage = "";
+    this.alertType = "info"; // "info" | "warning" | "error"
   }
 
-  // app.js ആവശ്യപ്പെടുന്ന പ്രധാന റെൻഡർ ഫങ്ക്ഷൻ
   render() {
-    // മാപ്പ് കണ്ടെയ്നർ ഉണ്ടെന്ന് ഉറപ്പാക്കാനും അതിന് കൃത്യമായ ഉയരം നൽകാനും
-    if (this.container) {
-      this.container.innerHTML = `
-        <div class="space-y-4 max-w-4xl mx-auto pb-12">
-          <div class="p-4 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl flex items-center justify-between shadow-sm">
-            <span class="text-xs font-bold text-emerald-700 dark:text-emerald-400 uppercase tracking-wider flex items-center gap-2">
-              <i data-lucide="map-pin" class="w-4 h-4 animate-bounce"></i> Live GPS Masjid Finder
-            </span>
-            <span id="gps-status" class="text-[11px] font-bold text-slate-500">Connecting GPS...</span>
+    if (!this.container) return;
+
+    this.container.innerHTML = `
+      <div class="space-y-4 max-w-4xl mx-auto pb-12">
+        <!-- Header & Refresh GPS Controls -->
+        <div class="p-4 sm:p-5 bg-white dark:bg-slate-800/95 border border-slate-200 dark:border-slate-700 rounded-3xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-sm">
+          <div>
+            <h1 class="text-lg sm:text-xl font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
+              <i data-lucide="map-pin" class="w-5 h-5 text-emerald-600 dark:text-emerald-400"></i>
+              Nearby Masjid Finder
+            </h1>
+            <p id="masjid-gps-status" class="text-xs font-semibold text-slate-500 dark:text-slate-400 mt-0.5">
+              Detecting your GPS location...
+            </p>
           </div>
-          <div id="masjid-map" style="height: 450px; width: 100%; min-height: 400px;" class="rounded-3xl shadow-md border border-slate-200 dark:border-slate-700/80 z-10"></div>
+
+          <div class="flex items-center gap-2 self-start sm:self-auto">
+            <span class="px-2.5 py-1 rounded-xl bg-emerald-50 dark:bg-emerald-950/70 border border-emerald-200 dark:border-emerald-800 text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
+              ${SEARCH_RADIUS_KM} km radius
+            </span>
+            <button
+              id="btn-refresh-gps"
+              type="button"
+              class="px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm transition active-bounce"
+            >
+              <i data-lucide="crosshair" class="w-3.5 h-3.5"></i>
+              Refresh GPS
+            </button>
+          </div>
         </div>
-      `;
-      if (window.lucide) lucide.createIcons();
-    }
 
-    // ആദ്യ തവണ മാപ്പ് ലോഡ് ചെയ്യാൻ വേണ്ടി
-    if (!this.map) {
-      setTimeout(() => {
-        this.initMap();
-        this.startLocationTracking();
-      }, 100);
-    }
+        <!-- Fallback / Error / Info Banner -->
+        <div id="masjid-alert-banner" class="hidden rounded-2xl p-3.5 text-xs font-medium flex items-start justify-between gap-3 border">
+          <div class="flex items-start gap-2.5">
+            <i data-lucide="alert-circle" class="w-4 h-4 shrink-0 mt-0.5"></i>
+            <span id="masjid-alert-text"></span>
+          </div>
+          <button id="btn-retry-masjids" type="button" class="hidden shrink-0 px-2.5 py-1 rounded-lg bg-white/80 dark:bg-slate-900/60 text-xs font-bold border border-current/20 hover:opacity-90 transition">
+            Retry
+          </button>
+        </div>
+
+        <!-- Leaflet Map Container -->
+        <div class="relative rounded-3xl overflow-hidden shadow-md border border-slate-200 dark:border-slate-700/80">
+          <div id="masjid-map" style="height: 400px; width: 100%;" class="z-10"></div>
+        </div>
+
+        <!-- Nearby Masjids Scrollable List -->
+        <div class="bg-white dark:bg-slate-800/95 rounded-3xl p-4 sm:p-5 border border-slate-200 dark:border-slate-700 shadow-md">
+          <div class="flex items-center justify-between gap-2 mb-3">
+            <div>
+              <h2 class="text-base font-bold text-slate-800 dark:text-slate-100">Mosques Near You</h2>
+              <p class="text-xs text-slate-500 dark:text-slate-400">Sorted by closest distance within ${SEARCH_RADIUS_KM} km</p>
+            </div>
+            <span id="masjid-count-badge" class="px-2.5 py-1 rounded-full bg-slate-100 dark:bg-slate-900 text-slate-700 dark:text-slate-300 text-xs font-bold">
+              0 found
+            </span>
+          </div>
+
+          <div id="masjid-list-container" class="max-h-[420px] overflow-y-auto space-y-2.5 pr-1">
+            <!-- Populated dynamically -->
+          </div>
+        </div>
+      </div>
+    `;
+
+    this.attachEvents();
+    if (window.lucide) window.lucide.createIcons();
+
+    setTimeout(() => {
+      this.initMap();
+      this.locateAndSearch();
+    }, 60);
   }
 
-  // പഴയ app.js കോഡ് സപ്പോർട്ട് ചെയ്യാൻ വേണ്ടി തൽക്കാലം ഇതും വെക്കുന്നു
-  init() {
-    this.render();
+  attachEvents() {
+    this.container.querySelector("#btn-refresh-gps")?.addEventListener("click", () => {
+      this.locateAndSearch({ forceGps: true });
+    });
+
+    this.container.querySelector("#btn-retry-masjids")?.addEventListener("click", () => {
+      if (isValidLatLng(this.activeLat, this.activeLng)) {
+        this.fetchAndRenderMasjids(this.activeLat, this.activeLng);
+      } else {
+        this.locateAndSearch({ forceGps: true });
+      }
+    });
   }
 
-  // Leaflet Map സെറ്റ് ചെയ്യാനുള്ള ഫങ്ക്ഷൻ
   initMap() {
-    if (this.map) return; 
-
     const mapDiv = document.getElementById("masjid-map");
-    if (!mapDiv) return;
+    if (!mapDiv || typeof L === "undefined") return;
 
-    // മാപ്പ് തുടക്കത്തിൽ കേരള ലൊക്കേഷനിൽ ലോഡ് ചെയ്യുന്നു (ലൊക്കേഷൻ കിട്ടുമ്പോൾ ഇത് മാറും)
-    this.map = L.map('masjid-map').setView([10.8505, 76.2711], 13); 
+    if (this.map) {
+      this.map.remove();
+      this.map = null;
+    }
 
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      attribution: '© OpenStreetMap contributors'
+    const savedLoc = Storage.getLocation();
+    const initialLat = isValidLatLng(this.activeLat, this.activeLng) ? this.activeLat : savedLoc.lat;
+    const initialLng = isValidLatLng(this.activeLat, this.activeLng) ? this.activeLng : savedLoc.lng;
+
+    this.map = L.map("masjid-map").setView([initialLat, initialLng], 14);
+    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      attribution: "&copy; OpenStreetMap contributors",
+      maxZoom: 19
     }).addTo(this.map);
   }
 
-  // ബ്രൗസറിന്റെ ജി.പി.എസ് വഴി ലൈവ് ലൊക്കേഷൻ ട്രാക്ക് ചെയ്യുക
-  startLocationTracking() {
-    if (!navigator.geolocation) {
-      alert("നിങ്ങളുടെ ബ്രൗസർ ജി.പി.എസ് ലൊക്കേഷൻ സപ്പോർട്ട് ചെയ്യുന്നില്ല.");
+  updateGpsStatus(text, tone = "neutral") {
+    const statusEl = this.container?.querySelector("#masjid-gps-status");
+    if (!statusEl) return;
+
+    statusEl.textContent = text;
+    statusEl.classList.remove(
+      "text-slate-500",
+      "dark:text-slate-400",
+      "text-emerald-600",
+      "dark:text-emerald-400",
+      "text-amber-600",
+      "dark:text-amber-400",
+      "text-red-500"
+    );
+
+    if (tone === "active") {
+      statusEl.classList.add("text-emerald-600", "dark:text-emerald-400");
+    } else if (tone === "warning") {
+      statusEl.classList.add("text-amber-600", "dark:text-amber-400");
+    } else if (tone === "error") {
+      statusEl.classList.add("text-red-500");
+    } else {
+      statusEl.classList.add("text-slate-500", "dark:text-slate-400");
+    }
+  }
+
+  setBanner(message = "", type = "info", showRetry = false) {
+    const banner = this.container?.querySelector("#masjid-alert-banner");
+    const textEl = this.container?.querySelector("#masjid-alert-text");
+    const retryBtn = this.container?.querySelector("#btn-retry-masjids");
+    if (!banner || !textEl) return;
+
+    if (!message) {
+      banner.classList.add("hidden");
       return;
     }
 
-    this.isLoading = true;
+    textEl.textContent = message;
+    banner.className = "rounded-2xl p-3.5 text-xs font-medium flex items-start justify-between gap-3 border";
 
-    this.watchId = navigator.geolocation.watchPosition(
+    if (type === "error") {
+      banner.classList.add("bg-red-50", "dark:bg-red-950/40", "text-red-700", "dark:text-red-300", "border-red-200", "dark:border-red-800");
+    } else if (type === "warning") {
+      banner.classList.add("bg-amber-50", "dark:bg-amber-950/30", "text-amber-800", "dark:text-amber-200", "border-amber-200", "dark:border-amber-800");
+    } else {
+      banner.classList.add("bg-emerald-50", "dark:bg-emerald-950/30", "text-emerald-800", "dark:text-emerald-200", "border-emerald-200", "dark:border-emerald-800");
+    }
+
+    if (retryBtn) {
+      retryBtn.classList.toggle("hidden", !showRetry);
+    }
+  }
+
+  locateAndSearch({ forceGps = false } = {}) {
+    if (this.isLoadingGps) return;
+
+    if (!("geolocation" in navigator)) {
+      this.handleGpsFallback("GPS is not supported by your browser. Showing Masjids near your saved city.");
+      return;
+    }
+
+    this.isLoadingGps = true;
+    this.setBanner("");
+    this.updateGpsStatus("Detecting live GPS location...", "neutral");
+    this.renderMasjidListLoading("Acquiring your GPS position...");
+
+    navigator.geolocation.getCurrentPosition(
       (position) => {
-        this.gpsLat = position.coords.latitude;
-        this.gpsLng = position.coords.longitude;
-        this.gpsAccuracy = position.coords.accuracy;
-        this.isGpsActive = true;
-        this.isLoading = false;
+        this.isLoadingGps = false;
+        const lat = position.coords.latitude;
+        const lng = position.coords.longitude;
+        const accuracy = Number(position.coords.accuracy) || 50;
 
-        const statusEl = document.getElementById("gps-status");
-        if (statusEl) statusEl.innerHTML = `<span class="text-emerald-600 dark:text-emerald-400">● GPS Active</span>`;
+        if (!isValidLatLng(lat, lng)) {
+          this.handleGpsFallback("Received invalid GPS coordinates. Using saved location instead.");
+          return;
+        }
 
-        this.updateUserLocationOnMap();
+        this.activeLat = lat;
+        this.activeLng = lng;
+        this.gpsAccuracy = accuracy;
+        this.isGpsLive = true;
+
+        this.updateGpsStatus(`GPS Active (±${Math.round(accuracy)} m)`, "active");
+        this.updateUserLocationOnMap(lat, lng, accuracy, true);
+        this.fetchAndRenderMasjids(lat, lng);
       },
       (error) => {
-        console.error("Error tracking location: ", error);
-        this.isLoading = false;
-        const statusEl = document.getElementById("gps-status");
-        if (statusEl) statusEl.innerHTML = `<span class="text-red-500">● GPS Error</span>`;
-        
+        this.isLoadingGps = false;
+        let reason = "Unable to detect GPS location.";
         if (error.code === error.PERMISSION_DENIED) {
-          alert("മാപ്പിൽ ലൊക്കേഷൻ കാണിക്കാൻ ദയവായി ലൊക്കേഷൻ പെർമിഷൻ അനുവദിക്കുക.");
+          reason = "GPS permission was denied. Enable location access and tap Refresh GPS, or browse results near your saved location.";
+        } else if (error.code === error.POSITION_UNAVAILABLE) {
+          reason = "GPS signal is unavailable right now. Showing Masjids near your saved location.";
+        } else if (error.code === error.TIMEOUT) {
+          reason = "GPS request timed out. Showing Masjids near your saved location.";
         }
+        this.handleGpsFallback(reason);
       },
       {
         enableHighAccuracy: true,
-        maximumAge: 0,
-        timeout: 10000
+        maximumAge: forceGps ? 0 : 30000,
+        timeout: 12000
       }
     );
   }
 
-  // മാപ്പിന്റെ സെന്ററിലേക്ക് യൂസറുടെ ലൊക്കേഷൻ കൊണ്ടുവരാനും മാർക്കർ കാണിക്കാനും
-  updateUserLocationOnMap() {
-    if (!this.map || !this.gpsLat || !this.gpsLng) return;
+  handleGpsFallback(message) {
+    const saved = Storage.getLocation();
+    this.activeLat = saved.lat;
+    this.activeLng = saved.lng;
+    this.gpsAccuracy = null;
+    this.isGpsLive = false;
 
-    const userPos = [this.gpsLat, this.gpsLng];
-    this.map.setView(userPos, 15);
-
-    if (this.userMarker) this.map.removeLayer(this.userMarker);
-    if (this.accuracyCircle) this.map.removeLayer(this.accuracyCircle);
-
-    this.userMarker = L.marker(userPos, {
-      title: "നിങ്ങളുടെ സ്ഥാനം"
-    }).addTo(this.map).bindPopup("നിങ്ങൾ ഇപ്പോൾ ഇവിടെയാണ്").openPopup();
-
-    this.accuracyCircle = L.circle(userPos, {
-      radius: this.gpsAccuracy,
-      color: '#10b981',
-      fillColor: '#10b981',
-      fillOpacity: 0.15
-    }).addTo(this.map);
-
-    this.fetchNearbyMosques();
+    this.updateGpsStatus(`Fallback: ${saved.cityName || "Saved Location"}`, "warning");
+    this.setBanner(message, "warning", false);
+    this.updateUserLocationOnMap(saved.lat, saved.lng, null, false);
+    this.fetchAndRenderMasjids(saved.lat, saved.lng);
   }
 
-  // പള്ളികളുടെ ഡാറ്റ എടുക്കാൻ
-  async fetchNearbyMosques() {
-    try {
-      this.masjids = await searchNearbyMasjids(this.gpsLat, this.gpsLng, this.searchRadiusKm);
-      this.renderMosqueMarkers();
-    } catch (err) {
-      console.error("പള്ളികളുടെ വിവരങ്ങൾ ലോഡ് ചെയ്യാൻ കഴിഞ്ഞില്ല:", err);
+  updateUserLocationOnMap(lat, lng, accuracy, isLive) {
+    if (!this.map || typeof L === "undefined") return;
+
+    const userPos = [lat, lng];
+    this.map.setView(userPos, 14);
+
+    if (this.userMarker) {
+      this.map.removeLayer(this.userMarker);
+      this.userMarker = null;
+    }
+    if (this.accuracyCircle) {
+      this.map.removeLayer(this.accuracyCircle);
+      this.accuracyCircle = null;
+    }
+
+    const userIcon = L.divIcon({
+      className: "ibadah-user-pin",
+      html: `
+        <div class="relative flex items-center justify-center w-6 h-6">
+          <span class="absolute w-6 h-6 rounded-full bg-sky-500/35 animate-ping"></span>
+          <span class="relative w-3.5 h-3.5 rounded-full bg-sky-600 border-2 border-white shadow-md"></span>
+        </div>
+      `,
+      iconSize: [24, 24],
+      iconAnchor: [12, 12]
+    });
+
+    const popupLabel = isLive ? "Your Live GPS Location" : "Saved Location (Fallback)";
+    this.userMarker = L.marker(userPos, { icon: userIcon, title: popupLabel })
+      .addTo(this.map)
+      .bindPopup(`<div class="text-xs font-bold text-slate-800">${escapeHtml(popupLabel)}</div>`);
+
+    if (accuracy && accuracy > 0) {
+      this.accuracyCircle = L.circle(userPos, {
+        radius: Math.min(accuracy, 1500),
+        color: "#0284c7",
+        weight: 1,
+        fillColor: "#0ea5e9",
+        fillOpacity: 0.12
+      }).addTo(this.map);
     }
   }
 
-  // പള്ളികൾ മാപ്പിൽ മാർക്കർ ആയി കാണിക്കാൻ
-  renderMosqueMarkers() {
-    this.mosqueMarkers.forEach(marker => this.map.removeLayer(marker));
-    this.mosqueMarkers = [];
-
-    if (!this.masjids || this.masjids.length === 0) return;
-
-    this.masjids.forEach(masjid => {
-      const mosquePos = [masjid.lat, masjid.lng];
-      const directionsUrl = getDirectionsUrl(this.gpsLat, this.gpsLng, masjid.lat, masjid.lng);
-
-      const marker = L.marker(mosquePos)
-        .addTo(this.map)
-        .bindPopup(`
-          <div class="p-1">
-            <h6 class="font-bold text-slate-800 text-sm m-0">${masjid.name}</h6>
-            <p class="text-xs text-slate-500 my-1">Distance: ${masjid.distanceKm} km</p>
-            <a href="${directionsUrl}" target="_blank" class="inline-block mt-1 px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold rounded-lg transition no-underline" style="color: white !important;">Navigate</a>
+  createGreenMosqueIcon() {
+    return L.divIcon({
+      className: "ibadah-mosque-pin",
+      html: `
+        <div style="width:32px;height:38px;display:flex;flex-direction:column;align-items:center;">
+          <div style="width:28px;height:28px;border-radius:9999px;background:#059669;border:2.5px solid #ffffff;box-shadow:0 4px 10px rgba(6,78,59,0.4);display:flex;align-items:center;justify-content:center;color:#ffffff;">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 2c-1.5 2-4 3.5-4 6v2h8V8c0-2.5-2.5-4-4-6z"/>
+              <path d="M5 10h14v10H5z"/>
+              <path d="M10 20v-5a2 2 0 0 1 4 0v5"/>
+            </svg>
           </div>
-        `);
-      
-      this.mosqueMarkers.push(marker);
+          <div style="width:0;height:0;border-left:5px solid transparent;border-right:5px solid transparent;border-top:7px solid #059669;margin-top:-2px;"></div>
+        </div>
+      `,
+      iconSize: [32, 38],
+      iconAnchor: [16, 36],
+      popupAnchor: [0, -32]
     });
   }
 
-  // ടാബ് മാറുമ്പോൾ ട്രാക്കിംഗ് നിർത്താൻ
-  destroy() {
-    if (this.watchId) {
-      navigator.geolocation.clearWatch(this.watchId);
-      this.watchId = null;
-      this.isGpsActive = false;
+  async fetchAndRenderMasjids(lat, lng) {
+    if (this.isLoadingMasjids) return;
+    this.isLoadingMasjids = true;
+    this.renderMasjidListLoading(`Searching mosques within ${SEARCH_RADIUS_KM} km...`);
+
+    try {
+      const results = await searchNearbyMasjids(lat, lng, SEARCH_RADIUS_KM);
+      this.masjids = results;
+      this.renderMosqueMarkers();
+      this.renderMasjidList();
+    } catch (err) {
+      console.error("Failed to fetch nearby Masjids:", err);
+      this.masjids = [];
+      this.clearMosqueMarkers();
+      this.setBanner(
+        err?.message || "Could not load nearby mosques from OpenStreetMap. Please check your internet connection.",
+        "error",
+        true
+      );
+      this.renderMasjidListError();
+    } finally {
+      this.isLoadingMasjids = false;
     }
-    this.map = null;
+  }
+
+  clearMosqueMarkers() {
+    if (!this.map) return;
+    this.mosqueMarkers.forEach(marker => this.map.removeLayer(marker));
+    this.mosqueMarkers.clear();
+  }
+
+  renderMosqueMarkers() {
+    if (!this.map || typeof L === "undefined") return;
+    this.clearMosqueMarkers();
+
+    if (!this.masjids || this.masjids.length === 0) return;
+
+    const greenIcon = this.createGreenMosqueIcon();
+
+    this.masjids.forEach(masjid => {
+      const safeName = escapeHtml(masjid.name);
+      const safeAddress = masjid.address ? `<p class="text-[11px] text-slate-500 mt-0.5 mb-1">${escapeHtml(masjid.address)}</p>` : "";
+      const safeDistance = escapeHtml(masjid.formattedDistance || `${masjid.distanceKm} km`);
+      const directionsUrl = escapeHtml(getDirectionsUrl(masjid.lat, masjid.lng));
+
+      const marker = L.marker([masjid.lat, masjid.lng], {
+        icon: greenIcon,
+        title: masjid.name
+      })
+        .addTo(this.map)
+        .bindPopup(`
+          <div class="p-1 min-w-[170px]">
+            <h6 class="font-bold text-slate-800 text-sm m-0 leading-snug">${safeName}</h6>
+            ${safeAddress}
+            <p class="text-xs font-semibold text-emerald-700 my-1">Distance: ${safeDistance}</p>
+            <a
+              href="${directionsUrl}"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="inline-flex items-center gap-1 mt-1 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold rounded-lg transition no-underline"
+              style="color: #ffffff !important;"
+            >
+              Get Directions
+            </a>
+          </div>
+        `);
+
+      this.mosqueMarkers.set(masjid.id, marker);
+    });
+  }
+
+  renderMasjidListLoading(message) {
+    const listEl = this.container?.querySelector("#masjid-list-container");
+    const badgeEl = this.container?.querySelector("#masjid-count-badge");
+    if (badgeEl) badgeEl.textContent = "Searching...";
+    if (!listEl) return;
+
+    listEl.innerHTML = `
+      <div class="py-10 text-center space-y-2">
+        <div class="w-8 h-8 mx-auto border-2 border-emerald-600 border-t-transparent rounded-full animate-spin"></div>
+        <p class="text-xs font-semibold text-slate-500 dark:text-slate-400">${escapeHtml(message)}</p>
+      </div>
+    `;
+  }
+
+  renderMasjidListError() {
+    const listEl = this.container?.querySelector("#masjid-list-container");
+    const badgeEl = this.container?.querySelector("#masjid-count-badge");
+    if (badgeEl) badgeEl.textContent = "Error";
+    if (!listEl) return;
+
+    listEl.innerHTML = `
+      <div class="py-10 text-center space-y-2">
+        <p class="text-sm font-bold text-slate-700 dark:text-slate-200">Unable to load nearby mosques</p>
+        <p class="text-xs text-slate-500 dark:text-slate-400">Tap Retry above or Refresh GPS to try again.</p>
+      </div>
+    `;
+  }
+
+  renderMasjidList() {
+    const listEl = this.container?.querySelector("#masjid-list-container");
+    const badgeEl = this.container?.querySelector("#masjid-count-badge");
+    if (badgeEl) {
+      badgeEl.textContent = `${this.masjids.length} found`;
+    }
+    if (!listEl) return;
+
+    if (this.masjids.length === 0) {
+      listEl.innerHTML = `
+        <div class="py-10 text-center space-y-1">
+          <p class="text-sm font-bold text-slate-700 dark:text-slate-200">No mosques found within ${SEARCH_RADIUS_KM} km</p>
+          <p class="text-xs text-slate-500 dark:text-slate-400">Try refreshing GPS or moving to an area mapped on OpenStreetMap.</p>
+        </div>
+      `;
+      return;
+    }
+
+    listEl.innerHTML = this.masjids
+      .map(masjid => {
+        const safeId = escapeHtml(masjid.id);
+        const safeName = escapeHtml(masjid.name);
+        const safeAddress = masjid.address ? `<p class="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">${escapeHtml(masjid.address)}</p>` : "";
+        const safeDistance = escapeHtml(masjid.formattedDistance || `${masjid.distanceKm} km`);
+        const directionsUrl = escapeHtml(getDirectionsUrl(masjid.lat, masjid.lng));
+
+        return `
+          <div class="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-700/80 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:border-emerald-500/40 transition">
+            <div class="flex items-start gap-3 min-w-0">
+              <div class="w-10 h-10 rounded-xl bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-400 flex items-center justify-center shrink-0 border border-emerald-200 dark:border-emerald-800">
+                <i data-lucide="map-pin" class="w-4 h-4"></i>
+              </div>
+              <div class="min-w-0">
+                <h3 class="text-sm font-bold text-slate-800 dark:text-slate-100 truncate">${safeName}</h3>
+                ${safeAddress}
+                <span class="inline-flex items-center gap-1 mt-1 px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold border border-emerald-200/80 dark:border-emerald-800/60">
+                  ${safeDistance} away
+                </span>
+              </div>
+            </div>
+
+            <div class="flex items-center gap-2 shrink-0 self-end sm:self-center">
+              <button
+                type="button"
+                data-focus-masjid="${safeId}"
+                class="btn-focus-masjid px-3 py-2 rounded-xl bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold border border-slate-200 dark:border-slate-700 transition"
+              >
+                Focus
+              </button>
+              <a
+                href="${directionsUrl}"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-sm transition"
+              >
+                <i data-lucide="navigation" class="w-3.5 h-3.5"></i>
+                Get Directions
+              </a>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+
+    listEl.querySelectorAll(".btn-focus-masjid").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const masjidId = btn.getAttribute("data-focus-masjid");
+        const found = this.masjids.find(m => m.id === masjidId);
+        const marker = this.mosqueMarkers.get(masjidId);
+        if (found && this.map) {
+          this.map.setView([found.lat, found.lng], 16, { animate: true });
+          if (marker) marker.openPopup();
+          document.getElementById("masjid-map")?.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+      });
+    });
+
+    if (window.lucide) window.lucide.createIcons();
+  }
+
+  destroy() {
+    if (this.map) {
+      this.map.remove();
+      this.map = null;
+    }
+    this.userMarker = null;
+    this.accuracyCircle = null;
+    this.mosqueMarkers.clear();
   }
 }

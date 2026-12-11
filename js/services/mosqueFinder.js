@@ -1,62 +1,109 @@
 // Mosque Finder Service
-// Uses Overpass API (OpenStreetMap) to fetch real-world mosque data around the user's location
+// Uses OpenStreetMap Overpass API to fetch nearby mosques within a radius
+import { isValidLatLng, sanitizeText } from "../utils/sanitize.js";
+
+const OVERPASS_ENDPOINT = "https://overpass-api.de/api/interpreter";
+const REQUEST_TIMEOUT_MS = 20000;
 
 /**
- * യൂസറുടെ അക്ഷാംശവും രേഖാംശവും (Lat/Lng) അടിസ്ഥാനമാക്കി നിശ്ചിത റേഡിയസിനുള്ളിലെ പള്ളികൾ തിരയുന്നു
+ * Queries OpenStreetMap Overpass API for mosques within radiusKm of (lat, lng).
+ * Returns an array sorted ascending by distance.
  */
 export async function searchNearbyMasjids(lat, lng, radiusKm = 5) {
-  // Overpass API വഴി പള്ളികളുടെ (amenity=place_of_worship & religion=muslim) വിവരങ്ങൾ എടുക്കാനുള്ള ക്വറി
-  const overpassUrl = `https://overpass-api.de[out:json][timeout:25];node["amenity"="place_of_worship"]["religion"="muslim"](around:${radiusKm * 1000},${lat},${lng});out body;`;
+  if (!isValidLatLng(lat, lng)) {
+    throw new Error("Invalid coordinates provided for Masjid search.");
+  }
+
+  const radiusMeters = Math.round(Math.min(25, Math.max(0.5, Number(radiusKm) || 5)) * 1000);
+  const query = `[out:json][timeout:25];(node["amenity"="place_of_worship"]["religion"="muslim"](around:${radiusMeters},${lat},${lng});way["amenity"="place_of_worship"]["religion"="muslim"](around:${radiusMeters},${lat},${lng});relation["amenity"="place_of_worship"]["religion"="muslim"](around:${radiusMeters},${lat},${lng}););out center;`;
+  const requestUrl = `${OVERPASS_ENDPOINT}?data=${encodeURIComponent(query)}`;
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
   try {
-    const response = await fetch(overpassUrl);
-    if (!response.ok) throw new Error("Network response was not ok");
-    
-    const data = await response.json();
-    
-    if (!data.elements || data.elements.length === 0) {
-      return []; // പള്ളികളൊന്നും കണ്ടെത്തിയില്ലെങ്കിൽ കാലിയായ ലിസ്റ്റ് നൽകും
-    }
-
-    // കിട്ടിയ പള്ളികളുടെ വിവരങ്ങൾ ഭംഗിയായി ക്രമീകരിക്കുന്നു
-    const masjids = data.elements.map(element => {
-      const name = element.tags.name || "Masjid / Mosque";
-      const distance = calculateDistance(lat, lng, element.lat, element.lon);
-      
-      return {
-        id: element.id,
-        name: name,
-        lat: element.lat,
-        lng: element.lon,
-        distanceKm: distance.toFixed(2) // രണ്ട് ദശാംശ സംഖ്യയിലേക്ക് മാറ്റുന്നു (ഉദാ: 1.25 km)
-      };
+    const response = await fetch(requestUrl, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      signal: controller.signal
     });
 
-    // ഏറ്റവും അടുത്തുള്ള പള്ളികൾ ആദ്യം വരാൻ വേണ്ടി ദൂരത്തിന്റെ അടിസ്ഥാനത്തിൽ സോർട്ട് (Sort) ചെയ്യുന്നു
-    return masjids.sort((a, b) => a.distanceKm - b.distanceKm);
+    if (!response.ok) {
+      throw new Error(`Overpass API returned status ${response.status}`);
+    }
 
-  } catch (error) {
-    console.error("Overpass API വഴി പള്ളികൾ കണ്ടെത്താൻ കഴിഞ്ഞില്ല:", error);
-    // ഒരുപക്ഷേ ഇന്റർനെറ്റ് ഇല്ലെങ്കിലോ API ഡൗൺ ആയാലോ ആപ്പ് ക്രാഷ് ആകാതിരിക്കാൻ ചില താൽക്കാലിക സാമ്പിൾ ഡാറ്റ കാണിക്കുന്നു
-    return [
-      { id: "mock_1", name: "Central Juma Masjid", lat: lat + 0.005, lng: lng + 0.005, distanceKm: "0.75" },
-      { id: "mock_2", name: "Town Mosque", lat: lat - 0.008, lng: lng + 0.003, distanceKm: "1.20" }
-    ];
+    const data = await response.json();
+    const elements = Array.isArray(data?.elements) ? data.elements : [];
+
+    const seenKeys = new Set();
+    const masjids = [];
+
+    for (const element of elements) {
+      const mLat = typeof element.lat === "number" ? element.lat : element.center?.lat;
+      const mLng = typeof element.lon === "number" ? element.lon : element.center?.lon;
+      if (!isValidLatLng(mLat, mLng)) continue;
+
+      const tags = element.tags && typeof element.tags === "object" ? element.tags : {};
+      const rawName = tags.name || tags["name:en"] || tags["name:ar"] || "Masjid / Mosque";
+      const name = sanitizeText(rawName, 100) || "Masjid / Mosque";
+
+      const addressParts = [
+        sanitizeText(tags["addr:street"] || "", 60),
+        sanitizeText(tags["addr:suburb"] || tags["addr:city"] || "", 40)
+      ].filter(Boolean);
+      const address = addressParts.join(", ");
+
+      // Deduplicate identical name + very close coordinates
+      const dedupeKey = `${name.toLowerCase()}_${mLat.toFixed(4)}_${mLng.toFixed(4)}`;
+      if (seenKeys.has(dedupeKey)) continue;
+      seenKeys.add(dedupeKey);
+
+      const distance = calculateDistance(lat, lng, mLat, mLng);
+
+      masjids.push({
+        id: `${element.type || "node"}_${element.id}`,
+        name,
+        address,
+        lat: mLat,
+        lng: mLng,
+        distance,
+        distanceKm: distance.toFixed(2),
+        formattedDistance: formatDistance(distance)
+      });
+    }
+
+    return masjids.sort((a, b) => a.distance - b.distance);
+  } catch (err) {
+    if (err.name === "AbortError") {
+      throw new Error("Search timed out while contacting OpenStreetMap Overpass API. Please try again.");
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeoutId);
   }
 }
 
 /**
- * ഗൂഗിൾ മാപ്പിലേക്ക് നാവിഗേറ്റ് ചെയ്യാനുള്ള ലിങ്ക് തയാറാക്കുന്നു
+ * Builds a Google Maps directions URL to the destination Masjid coordinates.
  */
-export function getDirectionsUrl(userLat, userLng, destinationLat, destinationLng) {
-  return `https://google.com{userLat},${userLng}&destination=${destinationLat},${destinationLng}&travelmode=driving`;
+export function getDirectionsUrl(destinationLat, destinationLng) {
+  const lat = Number(destinationLat);
+  const lng = Number(destinationLng);
+  if (!isValidLatLng(lat, lng)) {
+    return "https://www.google.com/maps";
+  }
+  return `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(`${lat},${lng}`)}`;
 }
 
-/**
- * രണ്ട് ഭൂമിശാസ്ത്ര ലൊക്കേഷനുകൾ തമ്മിലുള്ള ദൂരം കണക്കാക്കാനുള്ള Haversine ഫോർമുല
- */
+function formatDistance(distanceKm) {
+  if (distanceKm < 1) {
+    return `${Math.round(distanceKm * 1000)} m`;
+  }
+  return `${distanceKm.toFixed(2)} km`;
+}
+
 function calculateDistance(lat1, lon1, lat2, lon2) {
-  const R = 6371; // ഭൂമിയുടെ റേഡിയസ് (കിമീ)
+  const R = 6371;
   const dLat = deg2rad(lat2 - lat1);
   const dLon = deg2rad(lon2 - lon1);
   const a =

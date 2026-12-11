@@ -3,6 +3,7 @@
 import { calculateQiblaDirection, calculateDistanceToMecca } from "../services/prayerTimes.js";
 import { Storage } from "../services/storage.js";
 import { sounds } from "../services/soundEffects.js";
+import { escapeHtml } from "../utils/sanitize.js";
 
 export class QiblaTab {
   constructor(app) {
@@ -13,7 +14,6 @@ export class QiblaTab {
     this.hasSensor = false;
     this.isAligned = false;
     this.orientationHandler = null;
-    this.manualHeading = 0;
   }
 
   render() {
@@ -37,7 +37,7 @@ export class QiblaTab {
           <div class="flex items-center justify-center gap-3 pt-1">
             <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/60">
               <i data-lucide="map-pin" class="w-3.5 h-3.5"></i>
-              ${loc.cityName}
+              ${escapeHtml(loc.cityName)}
             </span>
             <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800/60">
               <i data-lucide="navigation" class="w-3.5 h-3.5"></i>
@@ -181,7 +181,7 @@ export class QiblaTab {
         this.isAligned = true;
       }
       badge.className = "mb-6 px-4 py-1.5 rounded-full text-xs font-bold transition-all duration-300 bg-amber-400 text-emerald-950 border border-amber-300 shadow-lg shadow-amber-400/20 ring-4 ring-amber-400/30 flex items-center gap-2 animate-pulse";
-      statusText.innerHTML = `✨ You are facing Mecca (${this.qiblaAngle}°)`;
+      statusText.textContent = `You are facing Mecca (${this.qiblaAngle}°)`;
     } else {
       this.isAligned = false;
       badge.className = "mb-6 px-4 py-1.5 rounded-full text-xs font-bold transition-all duration-300 bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-600 flex items-center gap-2";

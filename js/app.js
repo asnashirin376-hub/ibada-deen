@@ -5,8 +5,10 @@ import { QuranTab } from "./components/quranTab.js";
 import { TasbeehTab } from "./components/tasbeehTab.js";
 import { QiblaTab } from "./components/qiblaTab.js";
 import { MasjidTab } from "./components/masjidTab.js";
+import { AiCompanion } from "./components/aiCompanion.js";
 import { quranAudio } from "./services/quranApi.js";
 import { notificationService } from "./services/notifications.js";
+import { escapeHtml, sanitizeText } from "./utils/sanitize.js";
 
 // Popular Islamic and international cities for quick location switching
 export const POPULAR_CITIES = [
@@ -31,27 +33,27 @@ class IbadahDailyApp {
     this.currentTab = "home";
     this.tabs = {};
     this.theme = Storage.getTheme();
+    this.aiCompanion = new AiCompanion(this);
+    this.toastTimer = null;
   }
 
   init() {
     this.applyTheme(this.theme);
     this.initTabs();
+    this.aiCompanion.init();
     this.attachGlobalListeners();
     this.setupAudioPlayerBar();
 
-    // Seed an initial history state and honour any existing hash on load
-    const startTab = ["home","quran","tasbeeh","qibla","masjid"]
+    const startTab = ["home", "quran", "tasbeeh", "qibla", "masjid"]
       .find(t => window.location.hash === `#${t}`) || "home";
     window.history.replaceState({ tab: startTab }, "", `#${startTab}`);
     this.switchTab(startTab, { pushState: false });
 
-    // Setup notifications scheduler and dot
     this.updateNotificationStatus();
     notificationService.startScheduler(() => {
       return this.tabs.home ? this.tabs.home.currentTimings : null;
     });
 
-    // Automatically detect location if first time
     const loc = Storage.getLocation();
     if (!loc.isAuto && "geolocation" in navigator) {
       this.detectUserLocation(false);
@@ -71,22 +73,18 @@ class IbadahDailyApp {
   switchTab(tabName, { pushState = true } = {}) {
     if (!this.tabs[tabName]) return;
 
-    // Call destroy on previous tab if necessary
     if (this.tabs[this.currentTab] && typeof this.tabs[this.currentTab].destroy === "function") {
       this.tabs[this.currentTab].destroy();
     }
 
     this.currentTab = tabName;
 
-    // Push a browser history entry so the hardware Back button works
     if (pushState) {
       window.history.pushState({ tab: tabName }, "", `#${tabName}`);
     }
 
-    // Update bottom nav active styling
     document.querySelectorAll(".nav-tab-btn").forEach(btn => {
       const t = btn.getAttribute("data-tab");
-      const icon = btn.querySelector(".nav-icon");
       const label = btn.querySelector(".nav-label");
 
       if (t === tabName) {
@@ -102,14 +100,12 @@ class IbadahDailyApp {
       }
     });
 
-    // Hide all tab containers & show selected
     document.querySelectorAll(".tab-view-container").forEach(el => el.classList.add("hidden"));
     const activeEl = document.getElementById(`tab-${tabName}`);
     if (activeEl) {
       activeEl.classList.remove("hidden");
     }
 
-    // Render tab content
     this.tabs[tabName].render();
     window.scrollTo({ top: 0, behavior: "instant" });
 
@@ -158,22 +154,19 @@ class IbadahDailyApp {
 
         let cityName = "Current Location";
         try {
-          // Reverse geocoding via OpenStreetMap Nominatim
-          const res = await fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lng}&zoom=10`);
+          const res = await fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lng)}&zoom=10`);
           if (res.ok) {
             const data = await res.json();
-            cityName = (data.address && (data.address.city || data.address.town || data.address.county || data.address.state)) || "My Location";
+            const rawCity = data.address && (data.address.city || data.address.town || data.address.county || data.address.state);
+            cityName = sanitizeText(rawCity || "", 60) || "My Location";
           }
-        } catch (e) {
+        } catch {
           // Keep default
         }
 
-        const newLoc = { lat, lng, cityName, isAuto: true };
-        Storage.saveLocation(newLoc);
+        Storage.saveLocation({ lat, lng, cityName, isAuto: true });
 
         if (showToast) this.showToast(`Location set to ${cityName}`);
-
-        // Re-render current active tab to reflect new location
         this.tabs[this.currentTab].render();
       },
       (err) => {
@@ -190,10 +183,10 @@ class IbadahDailyApp {
     if (!modal || !citiesList) return;
 
     citiesList.innerHTML = POPULAR_CITIES.map(c => `
-      <button data-city-name="${c.name}" class="city-select-item w-full px-3.5 py-2.5 rounded-xl hover:bg-emerald-50 dark:hover:bg-emerald-950/50 flex items-center justify-between text-left transition border border-slate-100 dark:border-slate-800">
+      <button data-city-name="${escapeHtml(c.name)}" class="city-select-item w-full px-3.5 py-2.5 rounded-xl hover:bg-emerald-50 dark:hover:bg-emerald-950/50 flex items-center justify-between text-left transition border border-slate-100 dark:border-slate-800">
         <div>
-          <span class="font-bold text-xs text-slate-800 dark:text-slate-100 block">${c.name}</span>
-          <span class="text-[11px] text-slate-400">${c.country}</span>
+          <span class="font-bold text-xs text-slate-800 dark:text-slate-100 block">${escapeHtml(c.name)}</span>
+          <span class="text-[11px] text-slate-400">${escapeHtml(c.country)}</span>
         </div>
         <i data-lucide="chevron-right" class="w-3.5 h-3.5 text-slate-400"></i>
       </button>
@@ -265,24 +258,16 @@ class IbadahDailyApp {
     });
   }
 
-  showAudioPlayerBar(surahName, ayahNumber) {
-    const playerBar = document.getElementById("global-audio-bar");
-    playerBar?.classList.remove("translate-y-32");
-    const titleEl = document.getElementById("audio-bar-title");
-    const subEl = document.getElementById("audio-bar-subtitle");
-    if (titleEl) titleEl.textContent = `Surah ${surahName}`;
-    if (subEl) subEl.textContent = `Ayah ${ayahNumber} • Reciter: Mishary Alafasy`;
-  }
-
   showToast(message) {
     const toast = document.getElementById("app-toast");
     const msgEl = document.getElementById("toast-message");
     if (!toast || !msgEl) return;
 
-    msgEl.textContent = message;
+    msgEl.textContent = String(message ?? "");
     toast.classList.remove("translate-y-20", "opacity-0", "pointer-events-none");
 
-    setTimeout(() => {
+    if (this.toastTimer) clearTimeout(this.toastTimer);
+    this.toastTimer = setTimeout(() => {
       toast.classList.add("translate-y-20", "opacity-0", "pointer-events-none");
     }, 3000);
   }
@@ -291,11 +276,7 @@ class IbadahDailyApp {
     const settings = Storage.getNotificationSettings();
     const dot = document.getElementById("header-notif-dot");
     if (dot) {
-      if (settings.enabled) {
-        dot.classList.remove("hidden");
-      } else {
-        dot.classList.add("hidden");
-      }
+      dot.classList.toggle("hidden", !settings.enabled);
     }
   }
 
@@ -342,10 +323,8 @@ class IbadahDailyApp {
   }
 
   attachGlobalListeners() {
-    // ── Browser Back / Forward navigation ──────────────────────────────────
     window.addEventListener("popstate", (e) => {
       const tab = (e.state && e.state.tab) || "home";
-      // Handle Quran in-reader back: if reader is open, close it first
       const readerView = document.getElementById("quran-reader-view");
       if (tab === "quran" && readerView && !readerView.classList.contains("hidden")) {
         readerView.classList.add("hidden");
@@ -357,7 +336,6 @@ class IbadahDailyApp {
       this.switchTab(tab, { pushState: false });
     });
 
-    // Notification modal button
     document.getElementById("notification-modal-btn")?.addEventListener("click", () => {
       this.openNotificationModal();
     });
@@ -366,11 +344,10 @@ class IbadahDailyApp {
       document.getElementById("modal-notification-settings")?.classList.add("hidden");
     });
 
-    // Test Notification button
     document.getElementById("btn-test-notification")?.addEventListener("click", async () => {
       const perm = await notificationService.requestPermission();
       if (perm === "granted") {
-        notificationService.sendNotification("🔔 Ibadah Daily Reminder Test", {
+        notificationService.sendNotification("Ibadah Daily Reminder Test", {
           body: "Your prayer and daily dhikr reminders are configured and working properly!",
           tag: "test_notification"
         });
@@ -380,10 +357,9 @@ class IbadahDailyApp {
       }
     });
 
-    // Save Notifications button
     document.getElementById("btn-save-notifications")?.addEventListener("click", async () => {
       const masterToggle = document.getElementById("toggle-master-notifications");
-      let isEnabled = masterToggle ? masterToggle.checked : false;
+      const isEnabled = masterToggle ? masterToggle.checked : false;
 
       if (isEnabled) {
         const perm = await notificationService.requestPermission();
@@ -411,12 +387,10 @@ class IbadahDailyApp {
       this.showToast("Notification reminder settings saved!");
     });
 
-    // Theme toggle button
     document.getElementById("theme-toggle-btn")?.addEventListener("click", () => {
       this.toggleTheme();
     });
 
-    // Navigation tab buttons (Bottom Nav)
     document.querySelectorAll(".nav-tab-btn").forEach(btn => {
       btn.addEventListener("click", () => {
         const tab = btn.getAttribute("data-tab");
@@ -424,10 +398,10 @@ class IbadahDailyApp {
       });
     });
 
-    // Close location modal
     document.getElementById("btn-close-loc-modal")?.addEventListener("click", () => {
       document.getElementById("modal-location-selector")?.classList.add("hidden");
     });
+
     document.getElementById("btn-loc-detect-gps")?.addEventListener("click", () => {
       document.getElementById("modal-location-selector")?.classList.add("hidden");
       this.detectUserLocation();
@@ -435,7 +409,6 @@ class IbadahDailyApp {
   }
 }
 
-// Instantiate and start app on DOM ready
 document.addEventListener("DOMContentLoaded", () => {
   const app = new IbadahDailyApp();
   window.ibadahApp = app;

@@ -1,4 +1,4 @@
-// LocalStorage Management Service for Ibadah Daily
+// LocalStorage & SessionStorage Safe Management Service for Ibadah Daily
 const STORAGE_KEYS = {
   THEME: "ibadah_theme",
   TASBEEH_STATE: "ibadah_tasbeeh_state",
@@ -8,158 +8,248 @@ const STORAGE_KEYS = {
   LAST_READ: "ibadah_last_read",
   SETTINGS: "ibadah_settings",
   LOCATION: "ibadah_location",
-  AUDIO_SETTINGS: "ibadah_audio_settings",
   HISTORY: "ibadah_tasbeeh_history",
   NOTIFICATIONS: "ibadah_notifications",
-  HABITS: "ibadah_daily_habits"
+  HABITS: "ibadah_daily_habits",
+  GEMINI_API_KEY: "ibadah_gemini_api_key",
+  AI_CHAT_HISTORY: "ibadah_ai_chat_history"
 };
 
+function getDefaultLocalStorage() {
+  try {
+    return globalThis.localStorage || null;
+  } catch {
+    return null;
+  }
+}
+
+function getDefaultSessionStorage() {
+  try {
+    return globalThis.sessionStorage || null;
+  } catch {
+    return null;
+  }
+}
+
+function safeGetItem(key, fallback = null, storageArea = getDefaultLocalStorage()) {
+  try {
+    if (!storageArea) return fallback;
+    const val = storageArea.getItem(key);
+    return val !== null ? val : fallback;
+  } catch (err) {
+    console.warn(`Storage read failed for "${key}":`, err);
+    return fallback;
+  }
+}
+
+function safeSetItem(key, value, storageArea = getDefaultLocalStorage()) {
+  try {
+    if (!storageArea) return false;
+    storageArea.setItem(key, String(value));
+    return true;
+  } catch (err) {
+    console.warn(`Storage write failed for "${key}":`, err);
+    return false;
+  }
+}
+
+function safeRemoveItem(key, storageArea = getDefaultLocalStorage()) {
+  try {
+    if (!storageArea) return false;
+    storageArea.removeItem(key);
+    return true;
+  } catch (err) {
+    console.warn(`Storage remove failed for "${key}":`, err);
+    return false;
+  }
+}
+
+function safeGetJson(key, fallback, storageArea = getDefaultLocalStorage()) {
+  try {
+    if (!storageArea) return fallback;
+    const raw = storageArea.getItem(key);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    if (parsed === null || typeof parsed !== "object") {
+      return fallback;
+    }
+    if (Array.isArray(fallback) && !Array.isArray(parsed)) {
+      return fallback;
+    }
+    return parsed;
+  } catch (err) {
+    console.warn(`Corrupted JSON in storage for "${key}", using fallback:`, err);
+    return fallback;
+  }
+}
+
+function safeSetJson(key, value, storageArea = getDefaultLocalStorage()) {
+  try {
+    if (!storageArea) return false;
+    storageArea.setItem(key, JSON.stringify(value));
+    return true;
+  } catch (err) {
+    console.warn(`Storage JSON write failed for "${key}":`, err);
+    return false;
+  }
+}
+
 export const Storage = {
+  safeSessionGet(key, fallback = null) {
+    return safeGetJson(key, fallback, getDefaultSessionStorage());
+  },
+
+  safeSessionSet(key, value) {
+    return safeSetJson(key, value, getDefaultSessionStorage());
+  },
+
   getTheme() {
-    return localStorage.getItem(STORAGE_KEYS.THEME) || "light";
+    const theme = safeGetItem(STORAGE_KEYS.THEME, "light");
+    return theme === "dark" ? "dark" : "light";
   },
 
   setTheme(theme) {
-    localStorage.setItem(STORAGE_KEYS.THEME, theme);
+    safeSetItem(STORAGE_KEYS.THEME, theme === "dark" ? "dark" : "light");
   },
 
   getSettings() {
-    const saved = localStorage.getItem(STORAGE_KEYS.SETTINGS);
-    return saved ? JSON.parse(saved) : {
+    return safeGetJson(STORAGE_KEYS.SETTINGS, {
       sound: true,
       vibrate: true,
       calcMethod: 2, // ISNA
       madhab: "Shafi",
       arabicFontSize: 26,
       translationFontSize: 15
-    };
+    });
   },
 
   saveSettings(settings) {
-    localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(settings));
+    safeSetJson(STORAGE_KEYS.SETTINGS, settings);
   },
 
   getLocation() {
-    const saved = localStorage.getItem(STORAGE_KEYS.LOCATION);
-    return saved ? JSON.parse(saved) : {
+    const fallback = {
       lat: 21.4225, // Fallback to Mecca
       lng: 39.8262,
       cityName: "Makkah Al-Mukarramah",
       country: "Saudi Arabia",
       isAuto: false
     };
+    const loc = safeGetJson(STORAGE_KEYS.LOCATION, fallback);
+    if (
+      typeof loc.lat !== "number" ||
+      typeof loc.lng !== "number" ||
+      !Number.isFinite(loc.lat) ||
+      !Number.isFinite(loc.lng)
+    ) {
+      return fallback;
+    }
+    return loc;
   },
 
   saveLocation(location) {
-    localStorage.setItem(STORAGE_KEYS.LOCATION, JSON.stringify(location));
+    safeSetJson(STORAGE_KEYS.LOCATION, location);
   },
 
   getCustomDhikrs() {
-    const saved = localStorage.getItem(STORAGE_KEYS.CUSTOM_DHIKRS);
-    return saved ? JSON.parse(saved) : [];
+    return safeGetJson(STORAGE_KEYS.CUSTOM_DHIKRS, []);
   },
 
   saveCustomDhikr(dhikr) {
     const dhikrs = this.getCustomDhikrs();
     dhikrs.unshift(dhikr);
-    localStorage.setItem(STORAGE_KEYS.CUSTOM_DHIKRS, JSON.stringify(dhikrs));
+    safeSetJson(STORAGE_KEYS.CUSTOM_DHIKRS, dhikrs);
     return dhikrs;
   },
 
   deleteCustomDhikr(id) {
-    let dhikrs = this.getCustomDhikrs();
-    dhikrs = dhikrs.filter(d => d.id !== id);
-    localStorage.setItem(STORAGE_KEYS.CUSTOM_DHIKRS, JSON.stringify(dhikrs));
+    const dhikrs = this.getCustomDhikrs().filter(d => d && d.id !== id);
+    safeSetJson(STORAGE_KEYS.CUSTOM_DHIKRS, dhikrs);
     return dhikrs;
   },
 
   getDhikrCounts() {
-    const saved = localStorage.getItem(STORAGE_KEYS.DHIKR_COUNTS);
-    return saved ? JSON.parse(saved) : {};
+    return safeGetJson(STORAGE_KEYS.DHIKR_COUNTS, {});
   },
 
   saveDhikrCount(dhikrId, count) {
     const counts = this.getDhikrCounts();
     counts[dhikrId] = count;
-    localStorage.setItem(STORAGE_KEYS.DHIKR_COUNTS, JSON.stringify(counts));
+    safeSetJson(STORAGE_KEYS.DHIKR_COUNTS, counts);
   },
 
   getTasbeehActive() {
-    const saved = localStorage.getItem(STORAGE_KEYS.TASBEEH_STATE);
-    return saved ? JSON.parse(saved) : {
+    return safeGetJson(STORAGE_KEYS.TASBEEH_STATE, {
       activeId: "s_1",
       customTarget: 33,
       totalLifetimeCount: 0
-    };
+    });
   },
 
   saveTasbeehActive(state) {
-    localStorage.setItem(STORAGE_KEYS.TASBEEH_STATE, JSON.stringify(state));
+    safeSetJson(STORAGE_KEYS.TASBEEH_STATE, state);
   },
 
   getBookmarks() {
-    const saved = localStorage.getItem(STORAGE_KEYS.BOOKMARKS);
-    return saved ? JSON.parse(saved) : [];
+    return safeGetJson(STORAGE_KEYS.BOOKMARKS, []);
   },
 
   toggleBookmark(bookmark) {
-    let bookmarks = this.getBookmarks();
-    const index = bookmarks.findIndex(b => b.surah === bookmark.surah && b.ayah === bookmark.ayah);
+    const bookmarks = this.getBookmarks();
+    const index = bookmarks.findIndex(b => b && b.surah === bookmark.surah && b.ayah === bookmark.ayah);
     if (index >= 0) {
       bookmarks.splice(index, 1);
     } else {
       bookmarks.unshift(bookmark);
     }
-    localStorage.setItem(STORAGE_KEYS.BOOKMARKS, JSON.stringify(bookmarks));
+    safeSetJson(STORAGE_KEYS.BOOKMARKS, bookmarks);
     return bookmarks;
   },
 
   getLastRead() {
-    const saved = localStorage.getItem(STORAGE_KEYS.LAST_READ);
-    return saved ? JSON.parse(saved) : { surahNumber: 1, surahName: "Al-Fatihah", ayahNumber: 1 };
+    return safeGetJson(STORAGE_KEYS.LAST_READ, {
+      surahNumber: 1,
+      surahName: "Al-Fatihah",
+      ayahNumber: 1
+    });
   },
 
   setLastRead(surahNumber, surahName, ayahNumber) {
-    localStorage.setItem(STORAGE_KEYS.LAST_READ, JSON.stringify({ surahNumber, surahName, ayahNumber }));
+    safeSetJson(STORAGE_KEYS.LAST_READ, { surahNumber, surahName, ayahNumber });
   },
 
   getTasbeehHistory() {
-    const saved = localStorage.getItem(STORAGE_KEYS.HISTORY);
-    return saved ? JSON.parse(saved) : [];
+    return safeGetJson(STORAGE_KEYS.HISTORY, []);
   },
 
   saveTasbeehSession(session) {
     const history = this.getTasbeehHistory();
-    // Check if session with the same id exists to update it, else prepend
-    const existingIndex = history.findIndex(s => s.id === session.id);
+    const existingIndex = history.findIndex(s => s && s.id === session.id);
     if (existingIndex >= 0) {
       history[existingIndex] = { ...history[existingIndex], ...session };
     } else {
       history.unshift(session);
     }
-    // Limit to 150 items to keep storage performant
     if (history.length > 150) {
       history.pop();
     }
-    localStorage.setItem(STORAGE_KEYS.HISTORY, JSON.stringify(history));
+    safeSetJson(STORAGE_KEYS.HISTORY, history);
     return history;
   },
 
   deleteTasbeehSession(sessionId) {
-    let history = this.getTasbeehHistory();
-    history = history.filter(s => s.id !== sessionId);
-    localStorage.setItem(STORAGE_KEYS.HISTORY, JSON.stringify(history));
+    const history = this.getTasbeehHistory().filter(s => s && s.id !== sessionId);
+    safeSetJson(STORAGE_KEYS.HISTORY, history);
     return history;
   },
 
   clearTasbeehHistory() {
-    localStorage.removeItem(STORAGE_KEYS.HISTORY);
+    safeRemoveItem(STORAGE_KEYS.HISTORY);
     return [];
   },
 
   getNotificationSettings() {
-    const saved = localStorage.getItem(STORAGE_KEYS.NOTIFICATIONS);
-    return saved ? JSON.parse(saved) : {
+    return safeGetJson(STORAGE_KEYS.NOTIFICATIONS, {
       enabled: false,
       fajr: true,
       dhuhr: true,
@@ -170,16 +260,15 @@ export const Storage = {
       eveningDhikr: true,
       morningTime: "06:30",
       eveningTime: "17:30"
-    };
+    });
   },
 
   saveNotificationSettings(settings) {
-    localStorage.setItem(STORAGE_KEYS.NOTIFICATIONS, JSON.stringify(settings));
+    safeSetJson(STORAGE_KEYS.NOTIFICATIONS, settings);
   },
 
   getAllDailyHabits() {
-    const saved = localStorage.getItem(STORAGE_KEYS.HABITS);
-    return saved ? JSON.parse(saved) : {};
+    return safeGetJson(STORAGE_KEYS.HABITS, {});
   },
 
   getDailyHabits(dateKey) {
@@ -202,7 +291,7 @@ export const Storage = {
   saveDailyHabits(dateKey, habits) {
     const all = this.getAllDailyHabits();
     all[dateKey] = habits;
-    localStorage.setItem(STORAGE_KEYS.HABITS, JSON.stringify(all));
+    safeSetJson(STORAGE_KEYS.HABITS, all);
   },
 
   getWeeklyAnalytics() {
@@ -210,20 +299,17 @@ export const Storage = {
     const habitsAll = this.getAllDailyHabits();
     const result = [];
 
-    // Calculate last 7 days from today
     for (let i = 6; i >= 0; i--) {
       const d = new Date();
       d.setDate(d.getDate() - i);
       const dateKey = d.toISOString().split("T")[0];
       const dayLabel = d.toLocaleDateString("en-US", { weekday: "short" });
 
-      // Sum counts for sessions on this day
       const dayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
       const dayEnd = dayStart + 86400000;
-      const daySessions = history.filter(s => s.timestamp >= dayStart && s.timestamp < dayEnd);
+      const daySessions = history.filter(s => s && s.timestamp >= dayStart && s.timestamp < dayEnd);
       const totalCount = daySessions.reduce((sum, s) => sum + (s.completedCount || 0), 0);
 
-      // Habits done
       const dayHabits = habitsAll[dateKey] || {};
       const habitsCompleted = Object.values(dayHabits).filter(Boolean).length;
 
@@ -249,11 +335,10 @@ export const Storage = {
     const monthStart = new Date(currentYear, currentMonth, 1).getTime();
     const monthEnd = new Date(currentYear, currentMonth + 1, 0, 23, 59, 59).getTime();
 
-    const monthSessions = history.filter(s => s.timestamp >= monthStart && s.timestamp <= monthEnd);
+    const monthSessions = history.filter(s => s && s.timestamp >= monthStart && s.timestamp <= monthEnd);
     const totalRecitations = monthSessions.reduce((sum, s) => sum + (s.completedCount || 0), 0);
     const completedSessions = monthSessions.filter(s => s.status === "completed").length;
 
-    // Calculate streak
     let streak = 0;
     for (let i = 0; i < 60; i++) {
       const d = new Date();
@@ -262,14 +347,14 @@ export const Storage = {
       const dayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
       const dayEnd = dayStart + 86400000;
 
-      const hasSession = history.some(s => s.timestamp >= dayStart && s.timestamp < dayEnd);
+      const hasSession = history.some(s => s && s.timestamp >= dayStart && s.timestamp < dayEnd);
       const habits = habitsAll[dateKey];
       const hasHabits = habits && Object.values(habits).some(Boolean);
 
       if (hasSession || hasHabits) {
         streak++;
       } else if (i > 0) {
-        break; // Streak broken
+        break;
       }
     }
 
@@ -281,5 +366,30 @@ export const Storage = {
       activeStreak: streak,
       dailyAverage: Math.round(totalRecitations / Math.max(1, now.getDate()))
     };
+  },
+
+  getGeminiApiKey() {
+    return safeGetItem(STORAGE_KEYS.GEMINI_API_KEY, "") || "";
+  },
+
+  saveGeminiApiKey(apiKey) {
+    return safeSetItem(STORAGE_KEYS.GEMINI_API_KEY, String(apiKey || "").trim());
+  },
+
+  clearGeminiApiKey() {
+    return safeRemoveItem(STORAGE_KEYS.GEMINI_API_KEY);
+  },
+
+  getAiChatHistory() {
+    return safeGetJson(STORAGE_KEYS.AI_CHAT_HISTORY, []);
+  },
+
+  saveAiChatHistory(messages) {
+    const trimmed = Array.isArray(messages) ? messages.slice(-30) : [];
+    return safeSetJson(STORAGE_KEYS.AI_CHAT_HISTORY, trimmed);
+  },
+
+  clearAiChatHistory() {
+    return safeRemoveItem(STORAGE_KEYS.AI_CHAT_HISTORY);
   }
 };
