@@ -2,8 +2,60 @@
 // Uses OpenStreetMap Overpass API to fetch nearby mosques within a radius
 import { isValidLatLng, sanitizeText } from "../utils/sanitize.js";
 
-const OVERPASS_ENDPOINT = "https://overpass-api.de/api/interpreter";
-const REQUEST_TIMEOUT_MS = 20000;
+const OVERPASS_ENDPOINTS = [
+  "https://overpass-api.de/api/interpreter",
+  "https://overpass.kumi.systems/api/interpreter",
+  "https://lz4.overpass-api.de/api/interpreter"
+];
+const REQUEST_TIMEOUT_MS = 18000;
+const RETRYABLE_STATUSES = new Set([429, 502, 504]);
+
+/**
+ * Fetches an Overpass QL query from mirror endpoints sequentially,
+ * falling back on network failures, timeouts, or 429/502/504 responses.
+ */
+async function fetchOverpassWithFallback(query) {
+  const encodedQuery = encodeURIComponent(query);
+  let lastError = null;
+
+  for (const endpoint of OVERPASS_ENDPOINTS) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+    try {
+      const response = await fetch(`${endpoint}?data=${encodedQuery}`, {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        signal: controller.signal
+      });
+
+      if (!response.ok) {
+        const statusError = new Error(`Overpass API returned status ${response.status}`);
+        if (RETRYABLE_STATUSES.has(response.status) || response.status >= 500) {
+          lastError = statusError;
+          continue;
+        }
+        statusError.nonRetryable = true;
+        throw statusError;
+      }
+
+      return await response.json();
+    } catch (err) {
+      if (err.nonRetryable) {
+        throw err;
+      }
+      if (err.name === "AbortError") {
+        lastError = new Error("Search timed out while contacting OpenStreetMap Overpass API. Please try again.");
+        continue;
+      }
+      lastError = err;
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+
+  throw lastError || new Error("Failed to fetch nearby Masjids from Overpass API.");
+}
 
 /**
  * Queries OpenStreetMap Overpass API for mosques within radiusKm of (lat, lng).
@@ -15,72 +67,49 @@ export async function searchNearbyMasjids(lat, lng, radiusKm = 5) {
   }
 
   const radiusMeters = Math.round(Math.min(25, Math.max(0.5, Number(radiusKm) || 5)) * 1000);
-  const query = `[out:json][timeout:25];(node["amenity"="place_of_worship"]["religion"="muslim"](around:${radiusMeters},${lat},${lng});way["amenity"="place_of_worship"]["religion"="muslim"](around:${radiusMeters},${lat},${lng});relation["amenity"="place_of_worship"]["religion"="muslim"](around:${radiusMeters},${lat},${lng}););out center;`;
-  const requestUrl = `${OVERPASS_ENDPOINT}?data=${encodeURIComponent(query)}`;
+  const query = `[out:json][timeout:15];(node["amenity"="place_of_worship"]["religion"="muslim"](around:${radiusMeters},${lat},${lng});way["amenity"="place_of_worship"]["religion"="muslim"](around:${radiusMeters},${lat},${lng});relation["amenity"="place_of_worship"]["religion"="muslim"](around:${radiusMeters},${lat},${lng}););out center;`;
 
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const data = await fetchOverpassWithFallback(query);
+  const elements = Array.isArray(data?.elements) ? data.elements : [];
 
-  try {
-    const response = await fetch(requestUrl, {
-      method: "GET",
-      headers: { Accept: "application/json" },
-      signal: controller.signal
+  const seenKeys = new Set();
+  const masjids = [];
+
+  for (const element of elements) {
+    const mLat = typeof element.lat === "number" ? element.lat : element.center?.lat;
+    const mLng = typeof element.lon === "number" ? element.lon : element.center?.lon;
+    if (!isValidLatLng(mLat, mLng)) continue;
+
+    const tags = element.tags && typeof element.tags === "object" ? element.tags : {};
+    const rawName = tags.name || tags["name:en"] || tags["name:ar"] || "Masjid / Mosque";
+    const name = sanitizeText(rawName, 100) || "Masjid / Mosque";
+
+    const addressParts = [
+      sanitizeText(tags["addr:street"] || "", 60),
+      sanitizeText(tags["addr:suburb"] || tags["addr:city"] || "", 40)
+    ].filter(Boolean);
+    const address = addressParts.join(", ");
+
+    // Deduplicate identical name + very close coordinates
+    const dedupeKey = `${name.toLowerCase()}_${mLat.toFixed(4)}_${mLng.toFixed(4)}`;
+    if (seenKeys.has(dedupeKey)) continue;
+    seenKeys.add(dedupeKey);
+
+    const distance = calculateDistance(lat, lng, mLat, mLng);
+
+    masjids.push({
+      id: `${element.type || "node"}_${element.id}`,
+      name,
+      address,
+      lat: mLat,
+      lng: mLng,
+      distance,
+      distanceKm: distance.toFixed(2),
+      formattedDistance: formatDistance(distance)
     });
-
-    if (!response.ok) {
-      throw new Error(`Overpass API returned status ${response.status}`);
-    }
-
-    const data = await response.json();
-    const elements = Array.isArray(data?.elements) ? data.elements : [];
-
-    const seenKeys = new Set();
-    const masjids = [];
-
-    for (const element of elements) {
-      const mLat = typeof element.lat === "number" ? element.lat : element.center?.lat;
-      const mLng = typeof element.lon === "number" ? element.lon : element.center?.lon;
-      if (!isValidLatLng(mLat, mLng)) continue;
-
-      const tags = element.tags && typeof element.tags === "object" ? element.tags : {};
-      const rawName = tags.name || tags["name:en"] || tags["name:ar"] || "Masjid / Mosque";
-      const name = sanitizeText(rawName, 100) || "Masjid / Mosque";
-
-      const addressParts = [
-        sanitizeText(tags["addr:street"] || "", 60),
-        sanitizeText(tags["addr:suburb"] || tags["addr:city"] || "", 40)
-      ].filter(Boolean);
-      const address = addressParts.join(", ");
-
-      // Deduplicate identical name + very close coordinates
-      const dedupeKey = `${name.toLowerCase()}_${mLat.toFixed(4)}_${mLng.toFixed(4)}`;
-      if (seenKeys.has(dedupeKey)) continue;
-      seenKeys.add(dedupeKey);
-
-      const distance = calculateDistance(lat, lng, mLat, mLng);
-
-      masjids.push({
-        id: `${element.type || "node"}_${element.id}`,
-        name,
-        address,
-        lat: mLat,
-        lng: mLng,
-        distance,
-        distanceKm: distance.toFixed(2),
-        formattedDistance: formatDistance(distance)
-      });
-    }
-
-    return masjids.sort((a, b) => a.distance - b.distance);
-  } catch (err) {
-    if (err.name === "AbortError") {
-      throw new Error("Search timed out while contacting OpenStreetMap Overpass API. Please try again.");
-    }
-    throw err;
-  } finally {
-    clearTimeout(timeoutId);
   }
+
+  return masjids.sort((a, b) => a.distance - b.distance);
 }
 
 /**
