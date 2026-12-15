@@ -3,21 +3,24 @@ import { Storage } from "./storage.js";
 import { sanitizeMultilineText } from "../utils/sanitize.js";
 
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
-const GEMINI_MODELS = ["gemini-3.8-flash", "gemini-2.5-flash"];
 const REQUEST_TIMEOUT_MS = 25000;
+const MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
 
-const MODEL_GENERATION_CONFIG = {
-  "gemini-3.8-flash": {
-    // Higher ceiling accommodates Gemini 3.8 Flash thinking tokens alongside the reply.
-    maxOutputTokens: 2048,
-    thinkingConfig: {
-      thinkingLevel: "LOW"
-    }
-  },
-  "gemini-2.5-flash": {
-    temperature: 0.7,
-    maxOutputTokens: 2048
-  }
+const PREFERRED_MODELS = [
+  "gemini-3.8-flash",
+  "gemini-3.5-flash",
+  "gemini-3.0-flash",
+  "gemini-2.5-flash",
+  "gemini-2.0-flash",
+  "gemini-1.5-flash"
+];
+
+const EXCLUDED_MODEL_PATTERN = /(embedding|aqa|imagen|veo|tts|audio|live|robotics|computer-use|image-generation)/i;
+
+let discoveredModelsCache = {
+  apiKey: "",
+  models: [],
+  expiresAt: 0
 };
 
 const ISLAMIC_SYSTEM_INSTRUCTION = `You are Ibadah Daily AI, a warm, respectful, and knowledgeable Islamic companion inside an Islamic lifestyle app.
@@ -27,6 +30,106 @@ Your role:
 - Offer uplifting daily spiritual reminders, reflections, and encouragement for prayer, dhikr, patience, and good character.
 - When a question involves complex personal fiqh/legal rulings (fatwa), gently remind the user to consult a qualified local scholar.
 - Keep responses concise, well-structured, and easy to read on mobile screens.`;
+
+async function readApiErrorMessage(response) {
+  try {
+    const errJson = await response.json();
+    if (typeof errJson?.error?.message === "string" && errJson.error.message.trim()) {
+      return errJson.error.message.trim();
+    }
+  } catch {
+    // ignore non-JSON error body
+  }
+  const statusDetail = response.statusText ? ` ${response.statusText}` : "";
+  return `Gemini API request failed (HTTP ${response.status}${statusDetail}).`;
+}
+
+function rankGeminiModel(modelId) {
+  const exactIdx = PREFERRED_MODELS.indexOf(modelId);
+  if (exactIdx !== -1) return exactIdx;
+
+  const prefixIdx = PREFERRED_MODELS.findIndex(prefix => modelId.startsWith(`${prefix}-`));
+  if (prefixIdx !== -1) return PREFERRED_MODELS.length + prefixIdx;
+
+  if (/^gemini-.*flash/i.test(modelId) && !/lite/i.test(modelId)) return 50;
+  if (/^gemini-.*flash/i.test(modelId)) return 60;
+  if (/^gemini-.*pro/i.test(modelId)) return 70;
+  if (/^gemini-/i.test(modelId)) return 80;
+  return 100;
+}
+
+async function discoverAvailableModels(apiKey, signal) {
+  const now = Date.now();
+  if (
+    discoveredModelsCache.apiKey === apiKey &&
+    discoveredModelsCache.models.length > 0 &&
+    now < discoveredModelsCache.expiresAt
+  ) {
+    return discoveredModelsCache.models;
+  }
+
+  const response = await fetch(`${GEMINI_API_BASE}?pageSize=100`, {
+    method: "GET",
+    headers: {
+      "x-goog-api-key": apiKey
+    },
+    signal
+  });
+
+  if (!response.ok) {
+    throw new Error(await readApiErrorMessage(response));
+  }
+
+  let data;
+  try {
+    data = await response.json();
+  } catch {
+    throw new Error("Received an unexpected model list response from Gemini API.");
+  }
+
+  const rawModels = Array.isArray(data?.models) ? data.models : [];
+  const candidates = rawModels
+    .filter(m =>
+      Array.isArray(m?.supportedGenerationMethods) &&
+      m.supportedGenerationMethods.includes("generateContent")
+    )
+    .map(m => String(m?.name || "").replace(/^models\//, "").trim())
+    .filter(id => id && !EXCLUDED_MODEL_PATTERN.test(id));
+
+  const uniqueCandidates = [...new Set(candidates)].sort((a, b) => {
+    const rankDiff = rankGeminiModel(a) - rankGeminiModel(b);
+    if (rankDiff !== 0) return rankDiff;
+    return b.localeCompare(a);
+  });
+
+  if (uniqueCandidates.length === 0) {
+    throw new Error("No Gemini models supporting generateContent are available for this API key.");
+  }
+
+  discoveredModelsCache = {
+    apiKey,
+    models: uniqueCandidates,
+    expiresAt: now + MODEL_CACHE_TTL_MS
+  };
+
+  return uniqueCandidates;
+}
+
+function getGenerationConfig(model) {
+  if (/^gemini-3/i.test(model)) {
+    return {
+      // Higher ceiling accommodates Gemini 3 thinking tokens alongside the reply.
+      maxOutputTokens: 2048,
+      thinkingConfig: {
+        thinkingLevel: "LOW"
+      }
+    };
+  }
+  return {
+    temperature: 0.7,
+    maxOutputTokens: 2048
+  };
+}
 
 async function callGeminiModel(model, apiKey, payload, signal) {
   const url = `${GEMINI_API_BASE}/${encodeURIComponent(model)}:generateContent`;
@@ -68,34 +171,6 @@ function buildContents(history, cleanPrompt) {
     }
   }
   return contents;
-}
-
-/**
- * Translates Gemini HTTP error responses into safe, actionable user-facing messages.
- */
-function buildApiErrorMessage(status, apiMsg, model) {
-  const msgLower = String(apiMsg || "").toLowerCase();
-  const isKeyError =
-    status === 401 ||
-    status === 403 ||
-    (status === 400 && (msgLower.includes("api key") || msgLower.includes("api_key")));
-
-  if (isKeyError) {
-    return "Invalid or unauthorized Gemini API key. Please verify your key in API Settings.";
-  }
-  if (status === 400) {
-    return apiMsg || "Invalid request sent to Gemini API. Please try rephrasing your question.";
-  }
-  if (status === 404) {
-    return apiMsg || `Gemini model "${model}" is currently unavailable.`;
-  }
-  if (status === 429) {
-    return "Gemini API rate limit reached. Please wait a moment and try again.";
-  }
-  if (status >= 500) {
-    return "Gemini AI service is temporarily unavailable. Please try again shortly.";
-  }
-  return apiMsg || `Gemini API request failed (status ${status}).`;
 }
 
 /**
@@ -142,6 +217,7 @@ export const AiService = {
   },
 
   setApiKey(apiKey) {
+    discoveredModelsCache = { apiKey: "", models: [], expiresAt: 0 };
     const cleaned = String(apiKey || "").trim();
     if (!cleaned) {
       Storage.clearGeminiApiKey();
@@ -152,6 +228,7 @@ export const AiService = {
   },
 
   clearApiKey() {
+    discoveredModelsCache = { apiKey: "", models: [], expiresAt: 0 };
     Storage.clearGeminiApiKey();
   },
 
@@ -179,35 +256,29 @@ export const AiService = {
     const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
     try {
+      const models = await discoverAvailableModels(apiKey, controller.signal);
       let response = null;
-      let activeModel = GEMINI_MODELS[0];
 
-      for (const model of GEMINI_MODELS) {
-        activeModel = model;
+      for (const model of models) {
         const payload = {
           systemInstruction: {
             parts: [{ text: ISLAMIC_SYSTEM_INSTRUCTION }]
           },
           contents,
-          generationConfig: MODEL_GENERATION_CONFIG[model] || { maxOutputTokens: 2048 }
+          generationConfig: getGenerationConfig(model)
         };
 
         response = await callGeminiModel(model, apiKey, payload, controller.signal);
         if (response.ok) break;
-        if (response.status === 404) continue;
+        if (response.status === 404) {
+          discoveredModelsCache.expiresAt = 0;
+          continue;
+        }
         break;
       }
 
       if (!response || !response.ok) {
-        const status = response ? response.status : 0;
-        let apiMsg = "";
-        try {
-          const errJson = response ? await response.json() : null;
-          apiMsg = errJson?.error?.message || "";
-        } catch {
-          // ignore non-JSON error body
-        }
-        throw new Error(buildApiErrorMessage(status, apiMsg, activeModel));
+        throw new Error(response ? await readApiErrorMessage(response) : "No response received from Gemini API.");
       }
 
       let data;
