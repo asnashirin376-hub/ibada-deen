@@ -4,14 +4,17 @@ import { sanitizeMultilineText } from "../utils/sanitize.js";
 
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
 const REQUEST_TIMEOUT_MS = 30000;
+const MAX_RETRY_ATTEMPTS = 3;
+const RETRY_BASE_DELAY_MS = 1000;
 const SESSION_MODEL_CACHE_KEY = "ibadah_gemini_model_cache";
 
 const PREFERRED_MODELS = [
+  "gemini-2.5-flash",
+  "gemini-2.5-flash-lite",
+  "gemini-2.0-flash",
   "gemini-3.8-flash",
   "gemini-3.5-flash",
   "gemini-3.0-flash",
-  "gemini-2.5-flash",
-  "gemini-2.0-flash",
   "gemini-1.5-flash"
 ];
 
@@ -23,10 +26,12 @@ let discoveredModelsCache = {
 };
 
 class GeminiApiError extends Error {
-  constructor(message, status = 0) {
+  constructor(message, status = 0, { retryAfter = "", stage = "" } = {}) {
     super(message);
     this.name = "GeminiApiError";
     this.status = status;
+    this.retryAfter = retryAfter;
+    this.stage = stage;
   }
 }
 
@@ -51,6 +56,22 @@ function redactSecret(text, secret) {
   const str = String(text || "");
   if (!secret) return str;
   return str.split(secret).join("[REDACTED]");
+}
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function isRetryableStatus(status) {
+  return status === 429 || status === 503;
+}
+
+function getRetryDelayMs(attempt, retryAfterHeader = "") {
+  const parsedSeconds = Number(retryAfterHeader);
+  if (Number.isFinite(parsedSeconds) && parsedSeconds > 0 && parsedSeconds <= 10) {
+    return Math.ceil(parsedSeconds * 1000);
+  }
+  return RETRY_BASE_DELAY_MS * Math.pow(2, attempt - 1);
 }
 
 function readSessionModelCache(apiKey) {
@@ -172,7 +193,10 @@ function buildHttpErrorMessage(status, apiMessage, apiReason, model) {
 
 async function fetchGeminiJson(url, options, contextLabel, apiKey, model = "") {
   const controller = new AbortController();
+  const startedAt = Date.now();
   let didTimeout = false;
+  let stage = "fetch";
+
   const timeoutId = setTimeout(() => {
     didTimeout = true;
     controller.abort();
@@ -182,31 +206,39 @@ async function fetchGeminiJson(url, options, contextLabel, apiKey, model = "") {
   let rawText = "";
 
   try {
+    console.info(`[AiService] ${contextLabel} -> sending request (timeout ${REQUEST_TIMEOUT_MS}ms)`);
     response = await fetch(url, {
       ...options,
       signal: controller.signal
     });
+    stage = "response.text()";
     rawText = await response.text();
   } catch (err) {
+    const elapsedMs = Date.now() - startedAt;
     if (didTimeout) {
-      console.error(`[AiService] ${contextLabel} timed out after ${REQUEST_TIMEOUT_MS}ms`);
+      console.error(
+        `[AiService] ${contextLabel} timed out during ${stage} after ${elapsedMs}ms (limit ${REQUEST_TIMEOUT_MS}ms)`
+      );
       throw new GeminiApiError(
-        "Request timed out after 30 seconds. Please check your internet connection and try again."
+        `Request timed out after 30 seconds during ${stage}. Please check your internet connection and try again.`,
+        0,
+        { stage }
       );
     }
     if (err instanceof TypeError) {
-      console.error(`[AiService] ${contextLabel} network error:`, redactSecret(err?.message, apiKey));
+      console.error(`[AiService] ${contextLabel} network error during ${stage} (${elapsedMs}ms):`, redactSecret(err?.message, apiKey));
       throw new Error(
         "Network error: Unable to reach Google Gemini API. Please check your internet connection and try again."
       );
     }
     const safeMsg = redactSecret(err?.message || err?.name || "Request aborted", apiKey);
-    console.error(`[AiService] ${contextLabel} request failed:`, safeMsg);
+    console.error(`[AiService] ${contextLabel} request failed during ${stage} (${elapsedMs}ms):`, safeMsg);
     throw new Error(`Gemini API request failed: ${safeMsg}`);
   } finally {
     clearTimeout(timeoutId);
   }
 
+  const elapsedMs = Date.now() - startedAt;
   const data = parseJsonSafe(rawText);
 
   if (!response.ok) {
@@ -217,40 +249,78 @@ async function fetchGeminiJson(url, options, contextLabel, apiKey, model = "") {
     const loggedBody = data
       ? redactSecret(JSON.stringify(data), apiKey)
       : redactSecret(rawText.slice(0, 500), apiKey);
+    const retryAfter = response.headers?.get?.("retry-after") || "";
 
-    console.error(`[AiService] ${contextLabel} HTTP ${response.status} ${response.statusText || ""}:`, loggedBody);
+    console.error(
+      `[AiService] ${contextLabel} HTTP ${response.status} ${response.statusText || ""} (${elapsedMs}ms):`,
+      loggedBody
+    );
 
     throw new GeminiApiError(
       buildHttpErrorMessage(response.status, apiMessage, apiReason, model),
-      response.status
+      response.status,
+      { retryAfter }
     );
   }
 
   if (!data || typeof data !== "object") {
-    console.error(`[AiService] ${contextLabel} returned non-JSON HTTP ${response.status}`);
+    console.error(`[AiService] ${contextLabel} returned non-JSON HTTP ${response.status} (${elapsedMs}ms)`);
     throw new Error("Received an unexpected non-JSON response from Gemini API. Please try again.");
   }
 
+  console.info(`[AiService] ${contextLabel} -> HTTP ${response.status} (${elapsedMs}ms)`);
   return data;
 }
 
+/**
+ * Retries temporary HTTP 503 and 429 errors up to MAX_RETRY_ATTEMPTS with exponential backoff.
+ * Never retries invalid API key errors (400/401/403), 404s, timeouts, or network errors.
+ */
+async function withTransientRetry(operation, contextLabel) {
+  let lastError = null;
+
+  for (let attempt = 1; attempt <= MAX_RETRY_ATTEMPTS; attempt++) {
+    try {
+      return await operation();
+    } catch (err) {
+      lastError = err;
+      const canRetry = err instanceof GeminiApiError && isRetryableStatus(err.status);
+      if (!canRetry || attempt >= MAX_RETRY_ATTEMPTS) {
+        throw err;
+      }
+
+      const delayMs = getRetryDelayMs(attempt, err.retryAfter);
+      console.warn(
+        `[AiService] ${contextLabel} returned HTTP ${err.status}; retrying attempt ${attempt + 1}/${MAX_RETRY_ATTEMPTS} in ${delayMs}ms`
+      );
+      await sleep(delayMs);
+    }
+  }
+
+  throw lastError;
+}
+
 function rankGeminiModel(modelId) {
+  const isUnstableVariant = /-(preview|exp)\b/i.test(modelId);
+  const instabilityPenalty = isUnstableVariant ? 40 : 0;
+
   const exactIdx = PREFERRED_MODELS.indexOf(modelId);
-  if (exactIdx !== -1) return exactIdx;
+  if (exactIdx !== -1) return exactIdx + instabilityPenalty;
 
   const prefixIdx = PREFERRED_MODELS.findIndex(prefix => modelId.startsWith(`${prefix}-`));
-  if (prefixIdx !== -1) return PREFERRED_MODELS.length + prefixIdx;
+  if (prefixIdx !== -1) return PREFERRED_MODELS.length + prefixIdx + instabilityPenalty;
 
-  if (/^gemini-.*flash/i.test(modelId) && !/lite/i.test(modelId)) return 50;
-  if (/^gemini-.*flash/i.test(modelId)) return 60;
-  if (/^gemini-.*pro/i.test(modelId)) return 70;
-  if (/^gemini-/i.test(modelId)) return 80;
-  return 100;
+  if (/^gemini-.*flash/i.test(modelId) && !/lite/i.test(modelId)) return 50 + instabilityPenalty;
+  if (/^gemini-.*flash/i.test(modelId)) return 60 + instabilityPenalty;
+  if (/^gemini-.*pro/i.test(modelId)) return 70 + instabilityPenalty;
+  if (/^gemini-/i.test(modelId)) return 80 + instabilityPenalty;
+  return 100 + instabilityPenalty;
 }
 
 async function discoverAvailableModels(apiKey, { forceRefresh = false } = {}) {
   if (!forceRefresh) {
     if (discoveredModelsCache.apiKey === apiKey && discoveredModelsCache.models.length > 0) {
+      console.info(`[AiService] Using in-memory cached model: ${discoveredModelsCache.models[0]}`);
       return { models: discoveredModelsCache.models, fromCache: true };
     }
 
@@ -260,20 +330,25 @@ async function discoverAvailableModels(apiKey, { forceRefresh = false } = {}) {
         apiKey,
         models: sessionCached.models
       };
+      console.info(`[AiService] Using sessionStorage cached model: ${sessionCached.models[0]}`);
       return { models: sessionCached.models, fromCache: true };
     }
   }
 
-  const data = await fetchGeminiJson(
-    `${GEMINI_API_BASE}?pageSize=100`,
-    {
-      method: "GET",
-      headers: {
-        "x-goog-api-key": apiKey
-      }
-    },
-    "GET /models",
-    apiKey
+  const data = await withTransientRetry(
+    () =>
+      fetchGeminiJson(
+        `${GEMINI_API_BASE}?pageSize=100`,
+        {
+          method: "GET",
+          headers: {
+            "x-goog-api-key": apiKey
+          }
+        },
+        "GET /models",
+        apiKey
+      ),
+    "GET /models"
   );
 
   const rawModels = Array.isArray(data?.models) ? data.models : [];
@@ -295,7 +370,8 @@ async function discoverAvailableModels(apiKey, { forceRefresh = false } = {}) {
     throw new Error("No Gemini models supporting generateContent are available for this API key.");
   }
 
-  saveDiscoveredModelCache(apiKey, uniqueCandidates[0], uniqueCandidates);
+  console.info(`[AiService] Discovered models (top 3): ${uniqueCandidates.slice(0, 3).join(", ")}`);
+  discoveredModelsCache = { apiKey, models: uniqueCandidates };
 
   return { models: uniqueCandidates, fromCache: false };
 }
@@ -455,10 +531,11 @@ export const AiService = {
     let { models, fromCache } = await discoverAvailableModels(apiKey);
     let data = null;
     let selectedModel = null;
-    let last404Error = null;
+    let lastRetryableOr404Error = null;
 
     for (let attempt = 0; attempt < 2; attempt++) {
       let shouldRetryFreshDiscovery = false;
+      let overloadFallbacksUsed = 0;
 
       for (const model of models) {
         const payload = {
@@ -470,14 +547,23 @@ export const AiService = {
         };
 
         try {
-          data = await callGeminiModel(model, apiKey, payload);
+          data = await withTransientRetry(
+            () => callGeminiModel(model, apiKey, payload),
+            `POST /models/${model}:generateContent`
+          );
           selectedModel = model;
           break;
         } catch (err) {
           if (err instanceof GeminiApiError && err.status === 404) {
-            last404Error = err;
+            lastRetryableOr404Error = err;
             clearDiscoveredModelCache();
             shouldRetryFreshDiscovery = fromCache && attempt === 0;
+            continue;
+          }
+          if (err instanceof GeminiApiError && err.status === 503 && overloadFallbacksUsed < 1) {
+            lastRetryableOr404Error = err;
+            clearDiscoveredModelCache();
+            overloadFallbacksUsed++;
             continue;
           }
           throw err;
@@ -494,7 +580,7 @@ export const AiService = {
     }
 
     if (!data) {
-      throw last404Error || new Error("No available Gemini model succeeded. Please try again.");
+      throw lastRetryableOr404Error || new Error("No available Gemini model succeeded. Please try again.");
     }
 
     if (selectedModel) {
