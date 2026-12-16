@@ -3,7 +3,7 @@ import { Storage } from "./storage.js";
 import { sanitizeMultilineText } from "../utils/sanitize.js";
 
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
-const REQUEST_TIMEOUT_MS = 45000;
+const REQUEST_TIMEOUT_MS = 30000;
 const SESSION_MODEL_CACHE_KEY = "ibadah_gemini_model_cache";
 
 const PREFERRED_MODELS = [
@@ -15,12 +15,20 @@ const PREFERRED_MODELS = [
   "gemini-1.5-flash"
 ];
 
-const EXCLUDED_MODEL_PATTERN = /(embedding|aqa|imagen|veo|tts|audio|live|robotics|computer-use|image-generation)/i;
+const EXCLUDED_MODEL_PATTERN = /(embedding|aqa|imagen|veo|tts|audio|live|robotics|computer-use|image-generation|deep-research)/i;
 
 let discoveredModelsCache = {
   apiKey: "",
   models: []
 };
+
+class GeminiApiError extends Error {
+  constructor(message, status = 0) {
+    super(message);
+    this.name = "GeminiApiError";
+    this.status = status;
+  }
+}
 
 function getSessionStorageSafe() {
   try {
@@ -37,6 +45,12 @@ function hashApiKey(apiKey) {
     hash = Math.imul(hash, 16777619);
   }
   return (hash >>> 0).toString(36);
+}
+
+function redactSecret(text, secret) {
+  const str = String(text || "");
+  if (!secret) return str;
+  return str.split(secret).join("[REDACTED]");
 }
 
 function readSessionModelCache(apiKey) {
@@ -121,17 +135,103 @@ Your role:
 - When a question involves complex personal fiqh/legal rulings (fatwa), gently remind the user to consult a qualified local scholar.
 - Keep responses concise, well-structured, and easy to read on mobile screens.`;
 
-async function readApiErrorMessage(response) {
+function parseJsonSafe(rawText) {
+  if (!rawText) return null;
   try {
-    const errJson = await response.json();
-    if (typeof errJson?.error?.message === "string" && errJson.error.message.trim()) {
-      return errJson.error.message.trim();
-    }
+    return JSON.parse(rawText);
   } catch {
-    // ignore non-JSON error body
+    return null;
   }
-  const statusDetail = response.statusText ? ` ${response.statusText}` : "";
-  return `Gemini API request failed (HTTP ${response.status}${statusDetail}).`;
+}
+
+function buildHttpErrorMessage(status, apiMessage, apiReason, model) {
+  const detail = apiMessage ? ` (${apiMessage})` : "";
+
+  if (
+    status === 401 ||
+    status === 403 ||
+    (status === 400 && (apiReason === "API_KEY_INVALID" || /api key/i.test(apiMessage)))
+  ) {
+    return `Invalid or unauthorized Gemini API key (HTTP ${status}). Please check your key in Settings.${detail}`;
+  }
+  if (status === 429) {
+    return `Gemini API rate limit exceeded (HTTP 429). Please wait a moment and try again.${detail}`;
+  }
+  if (status === 404) {
+    const modelLabel = model ? ` "${model}"` : "";
+    return `Gemini model${modelLabel} was not found or is unavailable (HTTP 404).${detail}`;
+  }
+  if (status >= 500 && status < 600) {
+    return `Gemini API server error (HTTP ${status}). Please try again in a moment.${detail}`;
+  }
+  if (apiMessage) {
+    return `Gemini API error (HTTP ${status}): ${apiMessage}`;
+  }
+  return `Gemini API request failed (HTTP ${status}).`;
+}
+
+async function fetchGeminiJson(url, options, contextLabel, apiKey, model = "") {
+  const controller = new AbortController();
+  let didTimeout = false;
+  const timeoutId = setTimeout(() => {
+    didTimeout = true;
+    controller.abort();
+  }, REQUEST_TIMEOUT_MS);
+
+  let response;
+  let rawText = "";
+
+  try {
+    response = await fetch(url, {
+      ...options,
+      signal: controller.signal
+    });
+    rawText = await response.text();
+  } catch (err) {
+    if (didTimeout) {
+      console.error(`[AiService] ${contextLabel} timed out after ${REQUEST_TIMEOUT_MS}ms`);
+      throw new GeminiApiError(
+        "Request timed out after 30 seconds. Please check your internet connection and try again."
+      );
+    }
+    if (err instanceof TypeError) {
+      console.error(`[AiService] ${contextLabel} network error:`, redactSecret(err?.message, apiKey));
+      throw new Error(
+        "Network error: Unable to reach Google Gemini API. Please check your internet connection and try again."
+      );
+    }
+    const safeMsg = redactSecret(err?.message || err?.name || "Request aborted", apiKey);
+    console.error(`[AiService] ${contextLabel} request failed:`, safeMsg);
+    throw new Error(`Gemini API request failed: ${safeMsg}`);
+  } finally {
+    clearTimeout(timeoutId);
+  }
+
+  const data = parseJsonSafe(rawText);
+
+  if (!response.ok) {
+    const apiMessage = typeof data?.error?.message === "string"
+      ? redactSecret(data.error.message.trim(), apiKey)
+      : "";
+    const apiReason = data?.error?.details?.find(d => d?.reason)?.reason || data?.error?.status || "";
+    const loggedBody = data
+      ? redactSecret(JSON.stringify(data), apiKey)
+      : redactSecret(rawText.slice(0, 500), apiKey);
+
+    console.error(`[AiService] ${contextLabel} HTTP ${response.status} ${response.statusText || ""}:`, loggedBody);
+
+    throw new GeminiApiError(
+      buildHttpErrorMessage(response.status, apiMessage, apiReason, model),
+      response.status
+    );
+  }
+
+  if (!data || typeof data !== "object") {
+    console.error(`[AiService] ${contextLabel} returned non-JSON HTTP ${response.status}`);
+    throw new Error("Received an unexpected non-JSON response from Gemini API. Please try again.");
+  }
+
+  return data;
 }
 
 function rankGeminiModel(modelId) {
@@ -148,7 +248,7 @@ function rankGeminiModel(modelId) {
   return 100;
 }
 
-async function discoverAvailableModels(apiKey, signal, { forceRefresh = false } = {}) {
+async function discoverAvailableModels(apiKey, { forceRefresh = false } = {}) {
   if (!forceRefresh) {
     if (discoveredModelsCache.apiKey === apiKey && discoveredModelsCache.models.length > 0) {
       return { models: discoveredModelsCache.models, fromCache: true };
@@ -164,24 +264,17 @@ async function discoverAvailableModels(apiKey, signal, { forceRefresh = false } 
     }
   }
 
-  const response = await fetch(`${GEMINI_API_BASE}?pageSize=100`, {
-    method: "GET",
-    headers: {
-      "x-goog-api-key": apiKey
+  const data = await fetchGeminiJson(
+    `${GEMINI_API_BASE}?pageSize=100`,
+    {
+      method: "GET",
+      headers: {
+        "x-goog-api-key": apiKey
+      }
     },
-    signal
-  });
-
-  if (!response.ok) {
-    throw new Error(await readApiErrorMessage(response));
-  }
-
-  let data;
-  try {
-    data = await response.json();
-  } catch {
-    throw new Error("Received an unexpected model list response from Gemini API.");
-  }
+    "GET /models",
+    apiKey
+  );
 
   const rawModels = Array.isArray(data?.models) ? data.models : [];
   const candidates = rawModels
@@ -217,23 +310,38 @@ function getGenerationConfig(model) {
       }
     };
   }
+  if (/^gemini-2\.5-flash/i.test(model)) {
+    return {
+      temperature: 0.7,
+      maxOutputTokens: 2048,
+      // Disable dynamic thinking on 2.5 Flash so short chat replies do not stall.
+      thinkingConfig: {
+        thinkingBudget: 0
+      }
+    };
+  }
   return {
     temperature: 0.7,
     maxOutputTokens: 2048
   };
 }
 
-async function callGeminiModel(model, apiKey, payload, signal) {
+async function callGeminiModel(model, apiKey, payload) {
   const url = `${GEMINI_API_BASE}/${encodeURIComponent(model)}:generateContent`;
-  return fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-goog-api-key": apiKey
+  return fetchGeminiJson(
+    url,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": apiKey
+      },
+      body: JSON.stringify(payload)
     },
-    body: JSON.stringify(payload),
-    signal
-  });
+    `POST /models/${model}:generateContent`,
+    apiKey,
+    model
+  );
 }
 
 /**
@@ -344,75 +452,55 @@ export const AiService = {
 
     const contents = buildContents(history, cleanPrompt);
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    let { models, fromCache } = await discoverAvailableModels(apiKey);
+    let data = null;
+    let selectedModel = null;
+    let last404Error = null;
 
-    try {
-      let { models, fromCache } = await discoverAvailableModels(apiKey, controller.signal);
-      let response = null;
-      let selectedModel = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let shouldRetryFreshDiscovery = false;
 
-      for (let attempt = 0; attempt < 2; attempt++) {
-        let shouldRetryFreshDiscovery = false;
+      for (const model of models) {
+        const payload = {
+          systemInstruction: {
+            parts: [{ text: ISLAMIC_SYSTEM_INSTRUCTION }]
+          },
+          contents,
+          generationConfig: getGenerationConfig(model)
+        };
 
-        for (const model of models) {
-          const payload = {
-            systemInstruction: {
-              parts: [{ text: ISLAMIC_SYSTEM_INSTRUCTION }]
-            },
-            contents,
-            generationConfig: getGenerationConfig(model)
-          };
-
-          response = await callGeminiModel(model, apiKey, payload, controller.signal);
-          if (response.ok) {
-            selectedModel = model;
-            break;
-          }
-          if (response.status === 404) {
+        try {
+          data = await callGeminiModel(model, apiKey, payload);
+          selectedModel = model;
+          break;
+        } catch (err) {
+          if (err instanceof GeminiApiError && err.status === 404) {
+            last404Error = err;
             clearDiscoveredModelCache();
             shouldRetryFreshDiscovery = fromCache && attempt === 0;
             continue;
           }
-          shouldRetryFreshDiscovery = false;
-          break;
+          throw err;
         }
-
-        if (response?.ok || !shouldRetryFreshDiscovery) {
-          break;
-        }
-
-        const refreshed = await discoverAvailableModels(apiKey, controller.signal, { forceRefresh: true });
-        models = refreshed.models;
-        fromCache = false;
       }
 
-      if (!response || !response.ok) {
-        throw new Error(response ? await readApiErrorMessage(response) : "No response received from Gemini API.");
+      if (data || !shouldRetryFreshDiscovery) {
+        break;
       }
 
-      if (selectedModel) {
-        saveDiscoveredModelCache(apiKey, selectedModel, models);
-      }
-
-      let data;
-      try {
-        data = await response.json();
-      } catch {
-        throw new Error("Received an unexpected response from Gemini AI. Please try again.");
-      }
-
-      return extractReplyText(data);
-    } catch (err) {
-      if (err?.name === "AbortError") {
-        throw new Error("Request timed out. Please check your internet connection and try again.");
-      }
-      if (err instanceof TypeError) {
-        throw new Error("Unable to reach Gemini AI. Please check your internet connection and try again.");
-      }
-      throw err;
-    } finally {
-      clearTimeout(timeoutId);
+      const refreshed = await discoverAvailableModels(apiKey, { forceRefresh: true });
+      models = refreshed.models;
+      fromCache = false;
     }
+
+    if (!data) {
+      throw last404Error || new Error("No available Gemini model succeeded. Please try again.");
+    }
+
+    if (selectedModel) {
+      saveDiscoveredModelCache(apiKey, selectedModel, models);
+    }
+
+    return extractReplyText(data);
   }
 };
