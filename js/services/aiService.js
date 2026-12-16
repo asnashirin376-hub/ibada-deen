@@ -3,8 +3,8 @@ import { Storage } from "./storage.js";
 import { sanitizeMultilineText } from "../utils/sanitize.js";
 
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
-const REQUEST_TIMEOUT_MS = 25000;
-const MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
+const REQUEST_TIMEOUT_MS = 45000;
+const SESSION_MODEL_CACHE_KEY = "ibadah_gemini_model_cache";
 
 const PREFERRED_MODELS = [
   "gemini-3.8-flash",
@@ -19,9 +19,99 @@ const EXCLUDED_MODEL_PATTERN = /(embedding|aqa|imagen|veo|tts|audio|live|robotic
 
 let discoveredModelsCache = {
   apiKey: "",
-  models: [],
-  expiresAt: 0
+  models: []
 };
+
+function getSessionStorageSafe() {
+  try {
+    return globalThis.sessionStorage || null;
+  } catch {
+    return null;
+  }
+}
+
+function hashApiKey(apiKey) {
+  let hash = 2166136261;
+  for (let i = 0; i < apiKey.length; i++) {
+    hash ^= apiKey.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+function readSessionModelCache(apiKey) {
+  const storage = getSessionStorageSafe();
+  if (!storage || !apiKey) return null;
+
+  try {
+    const raw = storage.getItem(SESSION_MODEL_CACHE_KEY);
+    if (!raw) return null;
+
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || parsed.keyHash !== hashApiKey(apiKey)) {
+      return null;
+    }
+
+    const primaryModel = typeof parsed.model === "string" ? parsed.model.trim() : "";
+    const list = Array.isArray(parsed.models)
+      ? parsed.models.map(m => (typeof m === "string" ? m.trim() : "")).filter(Boolean)
+      : [];
+
+    const models = primaryModel
+      ? [primaryModel, ...list.filter(m => m !== primaryModel)]
+      : list;
+
+    if (models.length === 0) return null;
+    return { model: models[0], models };
+  } catch {
+    return null;
+  }
+}
+
+function saveDiscoveredModelCache(apiKey, model, models = []) {
+  const primaryModel = typeof model === "string" ? model.trim() : "";
+  const cleanList = Array.isArray(models)
+    ? models.map(m => (typeof m === "string" ? m.trim() : "")).filter(Boolean)
+    : [];
+  const orderedModels = primaryModel
+    ? [primaryModel, ...cleanList.filter(m => m !== primaryModel)]
+    : cleanList;
+
+  if (!apiKey || orderedModels.length === 0) return;
+
+  discoveredModelsCache = {
+    apiKey,
+    models: orderedModels
+  };
+
+  const storage = getSessionStorageSafe();
+  if (!storage) return;
+
+  try {
+    storage.setItem(
+      SESSION_MODEL_CACHE_KEY,
+      JSON.stringify({
+        keyHash: hashApiKey(apiKey),
+        model: orderedModels[0],
+        models: orderedModels
+      })
+    );
+  } catch {
+    // Ignore sessionStorage quota or access errors
+  }
+}
+
+function clearDiscoveredModelCache() {
+  discoveredModelsCache = { apiKey: "", models: [] };
+  const storage = getSessionStorageSafe();
+  if (!storage) return;
+
+  try {
+    storage.removeItem(SESSION_MODEL_CACHE_KEY);
+  } catch {
+    // Ignore sessionStorage access errors
+  }
+}
 
 const ISLAMIC_SYSTEM_INSTRUCTION = `You are Ibadah Daily AI, a warm, respectful, and knowledgeable Islamic companion inside an Islamic lifestyle app.
 Your role:
@@ -58,14 +148,20 @@ function rankGeminiModel(modelId) {
   return 100;
 }
 
-async function discoverAvailableModels(apiKey, signal) {
-  const now = Date.now();
-  if (
-    discoveredModelsCache.apiKey === apiKey &&
-    discoveredModelsCache.models.length > 0 &&
-    now < discoveredModelsCache.expiresAt
-  ) {
-    return discoveredModelsCache.models;
+async function discoverAvailableModels(apiKey, signal, { forceRefresh = false } = {}) {
+  if (!forceRefresh) {
+    if (discoveredModelsCache.apiKey === apiKey && discoveredModelsCache.models.length > 0) {
+      return { models: discoveredModelsCache.models, fromCache: true };
+    }
+
+    const sessionCached = readSessionModelCache(apiKey);
+    if (sessionCached && sessionCached.models.length > 0) {
+      discoveredModelsCache = {
+        apiKey,
+        models: sessionCached.models
+      };
+      return { models: sessionCached.models, fromCache: true };
+    }
   }
 
   const response = await fetch(`${GEMINI_API_BASE}?pageSize=100`, {
@@ -106,13 +202,9 @@ async function discoverAvailableModels(apiKey, signal) {
     throw new Error("No Gemini models supporting generateContent are available for this API key.");
   }
 
-  discoveredModelsCache = {
-    apiKey,
-    models: uniqueCandidates,
-    expiresAt: now + MODEL_CACHE_TTL_MS
-  };
+  saveDiscoveredModelCache(apiKey, uniqueCandidates[0], uniqueCandidates);
 
-  return uniqueCandidates;
+  return { models: uniqueCandidates, fromCache: false };
 }
 
 function getGenerationConfig(model) {
@@ -217,7 +309,7 @@ export const AiService = {
   },
 
   setApiKey(apiKey) {
-    discoveredModelsCache = { apiKey: "", models: [], expiresAt: 0 };
+    clearDiscoveredModelCache();
     const cleaned = String(apiKey || "").trim();
     if (!cleaned) {
       Storage.clearGeminiApiKey();
@@ -228,7 +320,7 @@ export const AiService = {
   },
 
   clearApiKey() {
-    discoveredModelsCache = { apiKey: "", models: [], expiresAt: 0 };
+    clearDiscoveredModelCache();
     Storage.clearGeminiApiKey();
   },
 
@@ -256,29 +348,51 @@ export const AiService = {
     const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
     try {
-      const models = await discoverAvailableModels(apiKey, controller.signal);
+      let { models, fromCache } = await discoverAvailableModels(apiKey, controller.signal);
       let response = null;
+      let selectedModel = null;
 
-      for (const model of models) {
-        const payload = {
-          systemInstruction: {
-            parts: [{ text: ISLAMIC_SYSTEM_INSTRUCTION }]
-          },
-          contents,
-          generationConfig: getGenerationConfig(model)
-        };
+      for (let attempt = 0; attempt < 2; attempt++) {
+        let shouldRetryFreshDiscovery = false;
 
-        response = await callGeminiModel(model, apiKey, payload, controller.signal);
-        if (response.ok) break;
-        if (response.status === 404) {
-          discoveredModelsCache.expiresAt = 0;
-          continue;
+        for (const model of models) {
+          const payload = {
+            systemInstruction: {
+              parts: [{ text: ISLAMIC_SYSTEM_INSTRUCTION }]
+            },
+            contents,
+            generationConfig: getGenerationConfig(model)
+          };
+
+          response = await callGeminiModel(model, apiKey, payload, controller.signal);
+          if (response.ok) {
+            selectedModel = model;
+            break;
+          }
+          if (response.status === 404) {
+            clearDiscoveredModelCache();
+            shouldRetryFreshDiscovery = fromCache && attempt === 0;
+            continue;
+          }
+          shouldRetryFreshDiscovery = false;
+          break;
         }
-        break;
+
+        if (response?.ok || !shouldRetryFreshDiscovery) {
+          break;
+        }
+
+        const refreshed = await discoverAvailableModels(apiKey, controller.signal, { forceRefresh: true });
+        models = refreshed.models;
+        fromCache = false;
       }
 
       if (!response || !response.ok) {
         throw new Error(response ? await readApiErrorMessage(response) : "No response received from Gemini API.");
+      }
+
+      if (selectedModel) {
+        saveDiscoveredModelCache(apiKey, selectedModel, models);
       }
 
       let data;
