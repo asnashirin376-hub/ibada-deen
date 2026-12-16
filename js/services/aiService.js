@@ -3,22 +3,14 @@ import { Storage } from "./storage.js";
 import { sanitizeMultilineText } from "../utils/sanitize.js";
 
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
-const REQUEST_TIMEOUT_MS = 30000;
+const REQUEST_TIMEOUT_MS = 45000;
 const MAX_RETRY_ATTEMPTS = 3;
 const RETRY_BASE_DELAY_MS = 1000;
 const SESSION_MODEL_CACHE_KEY = "ibadah_gemini_model_cache";
-
-const PREFERRED_MODELS = [
-  "gemini-2.5-flash",
-  "gemini-2.5-flash-lite",
-  "gemini-2.0-flash",
-  "gemini-3.8-flash",
-  "gemini-3.5-flash",
-  "gemini-3.0-flash",
-  "gemini-1.5-flash"
-];
+const MODEL_CACHE_VERSION = 2;
 
 const EXCLUDED_MODEL_PATTERN = /(embedding|aqa|imagen|veo|tts|audio|live|robotics|computer-use|image-generation|deep-research)/i;
+const SKIPPED_MODEL_PATTERN = /^gemini-(1\.5|2\.0|2\.5)\b/i;
 
 let discoveredModelsCache = {
   apiKey: "",
@@ -83,17 +75,25 @@ function readSessionModelCache(apiKey) {
     if (!raw) return null;
 
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || parsed.keyHash !== hashApiKey(apiKey)) {
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      parsed.v !== MODEL_CACHE_VERSION ||
+      parsed.keyHash !== hashApiKey(apiKey)
+    ) {
       return null;
     }
 
     const primaryModel = typeof parsed.model === "string" ? parsed.model.trim() : "";
     const list = Array.isArray(parsed.models)
-      ? parsed.models.map(m => (typeof m === "string" ? m.trim() : "")).filter(Boolean)
+      ? parsed.models
+          .map(m => (typeof m === "string" ? m.trim() : ""))
+          .filter(m => m && !SKIPPED_MODEL_PATTERN.test(m))
       : [];
 
-    const models = primaryModel
-      ? [primaryModel, ...list.filter(m => m !== primaryModel)]
+    const validPrimary = primaryModel && !SKIPPED_MODEL_PATTERN.test(primaryModel) ? primaryModel : "";
+    const models = validPrimary
+      ? [validPrimary, ...list.filter(m => m !== validPrimary)]
       : list;
 
     if (models.length === 0) return null;
@@ -106,10 +106,13 @@ function readSessionModelCache(apiKey) {
 function saveDiscoveredModelCache(apiKey, model, models = []) {
   const primaryModel = typeof model === "string" ? model.trim() : "";
   const cleanList = Array.isArray(models)
-    ? models.map(m => (typeof m === "string" ? m.trim() : "")).filter(Boolean)
+    ? models
+        .map(m => (typeof m === "string" ? m.trim() : ""))
+        .filter(m => m && !SKIPPED_MODEL_PATTERN.test(m))
     : [];
-  const orderedModels = primaryModel
-    ? [primaryModel, ...cleanList.filter(m => m !== primaryModel)]
+  const validPrimary = primaryModel && !SKIPPED_MODEL_PATTERN.test(primaryModel) ? primaryModel : "";
+  const orderedModels = validPrimary
+    ? [validPrimary, ...cleanList.filter(m => m !== validPrimary)]
     : cleanList;
 
   if (!apiKey || orderedModels.length === 0) return;
@@ -126,6 +129,7 @@ function saveDiscoveredModelCache(apiKey, model, models = []) {
     storage.setItem(
       SESSION_MODEL_CACHE_KEY,
       JSON.stringify({
+        v: MODEL_CACHE_VERSION,
         keyHash: hashApiKey(apiKey),
         model: orderedModels[0],
         models: orderedModels
@@ -147,6 +151,37 @@ function clearDiscoveredModelCache() {
     // Ignore sessionStorage access errors
   }
 }
+
+function clearStaleSessionModelCacheOnLoad() {
+  const storage = getSessionStorageSafe();
+  if (!storage) return;
+
+  try {
+    const raw = storage.getItem(SESSION_MODEL_CACHE_KEY);
+    if (!raw) return;
+
+    const parsed = JSON.parse(raw);
+    const cachedModel = typeof parsed?.model === "string" ? parsed.model.trim() : "";
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      parsed.v !== MODEL_CACHE_VERSION ||
+      !cachedModel ||
+      SKIPPED_MODEL_PATTERN.test(cachedModel) ||
+      /^gemini-3\.8\b/i.test(cachedModel)
+    ) {
+      storage.removeItem(SESSION_MODEL_CACHE_KEY);
+    }
+  } catch {
+    try {
+      storage.removeItem(SESSION_MODEL_CACHE_KEY);
+    } catch {
+      // Ignore sessionStorage access errors
+    }
+  }
+}
+
+clearStaleSessionModelCacheOnLoad();
 
 const ISLAMIC_SYSTEM_INSTRUCTION = `You are Ibadah Daily AI, a warm, respectful, and knowledgeable Islamic companion inside an Islamic lifestyle app.
 Your role:
@@ -220,7 +255,7 @@ async function fetchGeminiJson(url, options, contextLabel, apiKey, model = "") {
         `[AiService] ${contextLabel} timed out during ${stage} after ${elapsedMs}ms (limit ${REQUEST_TIMEOUT_MS}ms)`
       );
       throw new GeminiApiError(
-        `Request timed out after 30 seconds during ${stage}. Please check your internet connection and try again.`,
+        `Request timed out after 45 seconds during ${stage}. Please check your internet connection and try again.`,
         0,
         { stage }
       );
@@ -302,14 +337,19 @@ async function withTransientRetry(operation, contextLabel) {
 
 function rankGeminiModel(modelId) {
   const isUnstableVariant = /-(preview|exp)\b/i.test(modelId);
-  const instabilityPenalty = isUnstableVariant ? 40 : 0;
+  const instabilityPenalty = isUnstableVariant ? 2 : 0;
 
-  const exactIdx = PREFERRED_MODELS.indexOf(modelId);
-  if (exactIdx !== -1) return exactIdx + instabilityPenalty;
+  if (modelId === "gemini-3.5-flash") return 0;
+  if (/^gemini-3\.5-flash-/i.test(modelId)) return 2 + instabilityPenalty;
+  if (/^gemini-3\.5-/i.test(modelId)) return 6 + instabilityPenalty;
 
-  const prefixIdx = PREFERRED_MODELS.findIndex(prefix => modelId.startsWith(`${prefix}-`));
-  if (prefixIdx !== -1) return PREFERRED_MODELS.length + prefixIdx + instabilityPenalty;
+  // Any other Gemini 3.x Flash model (e.g. 3.0-flash, 3-flash-preview) before 3.8-flash.
+  if (/^gemini-3(?!\.8\b).*flash/i.test(modelId)) return 10 + instabilityPenalty;
 
+  if (modelId === "gemini-3.8-flash") return 30;
+  if (/^gemini-3\.8/i.test(modelId)) return 32 + instabilityPenalty;
+
+  if (/^gemini-3/i.test(modelId)) return 40 + instabilityPenalty;
   if (/^gemini-.*flash/i.test(modelId) && !/lite/i.test(modelId)) return 50 + instabilityPenalty;
   if (/^gemini-.*flash/i.test(modelId)) return 60 + instabilityPenalty;
   if (/^gemini-.*pro/i.test(modelId)) return 70 + instabilityPenalty;
@@ -358,7 +398,7 @@ async function discoverAvailableModels(apiKey, { forceRefresh = false } = {}) {
       m.supportedGenerationMethods.includes("generateContent")
     )
     .map(m => String(m?.name || "").replace(/^models\//, "").trim())
-    .filter(id => id && !EXCLUDED_MODEL_PATTERN.test(id));
+    .filter(id => id && !EXCLUDED_MODEL_PATTERN.test(id) && !SKIPPED_MODEL_PATTERN.test(id));
 
   const uniqueCandidates = [...new Set(candidates)].sort((a, b) => {
     const rankDiff = rankGeminiModel(a) - rankGeminiModel(b);
@@ -379,26 +419,15 @@ async function discoverAvailableModels(apiKey, { forceRefresh = false } = {}) {
 function getGenerationConfig(model) {
   if (/^gemini-3/i.test(model)) {
     return {
-      // Higher ceiling accommodates Gemini 3 thinking tokens alongside the reply.
-      maxOutputTokens: 2048,
+      maxOutputTokens: 600,
       thinkingConfig: {
         thinkingLevel: "LOW"
       }
     };
   }
-  if (/^gemini-2\.5-flash/i.test(model)) {
-    return {
-      temperature: 0.7,
-      maxOutputTokens: 2048,
-      // Disable dynamic thinking on 2.5 Flash so short chat replies do not stall.
-      thinkingConfig: {
-        thinkingBudget: 0
-      }
-    };
-  }
   return {
     temperature: 0.7,
-    maxOutputTokens: 2048
+    maxOutputTokens: 600
   };
 }
 
