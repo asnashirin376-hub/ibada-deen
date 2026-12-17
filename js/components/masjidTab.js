@@ -1,5 +1,5 @@
 // Masjid Locator Component
-// Interactive Leaflet Map + Two-Tier OpenStreetMap Search (Overpass + Nominatim) to find & navigate to nearby Masjids within 10km
+// Interactive Leaflet Map + OpenStreetMap Nominatim Search to find & navigate to nearby Masjids within 10km
 import { searchNearbyMasjids, getDirectionsUrl, getGoogleMapsSearchUrl } from "../services/mosqueFinder.js";
 import { Storage } from "../services/storage.js";
 import { escapeHtml, isValidLatLng } from "../utils/sanitize.js";
