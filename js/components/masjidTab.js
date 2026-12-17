@@ -98,7 +98,7 @@ export class MasjidTab {
               id="masjid-place-input"
               type="search"
               autocomplete="off"
-              placeholder="Search your town/place, e.g., Manjeri, Perinthalmanna..."
+              placeholder="Search town/place, e.g., Manjeri, Kozhikode..."
               class="w-full pl-10 pr-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-700 text-xs sm:text-sm text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/50 focus:border-emerald-500"
             />
           </div>
@@ -212,7 +212,7 @@ export class MasjidTab {
     const query = inputEl?.value?.trim() || "";
 
     if (!query) {
-      this.setBanner("Enter a town or area name (e.g., Manjeri, Perinthalmanna) to search nearby Masjids.", "warning", false);
+      this.setBanner("Enter a town or place name (e.g., Manjeri, Kozhikode) to search nearby Masjids.", "warning", false);
       inputEl?.focus();
       return;
     }
