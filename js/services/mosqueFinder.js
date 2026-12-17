@@ -1,13 +1,17 @@
 // Mosque Finder Service
 // Uses OpenStreetMap Nominatim API directly with sessionStorage caching
+// Supports local place/town geocoding and closer 3-5km Juma Masjid / Masjid / Mosque search
 import { isValidLatLng, sanitizeText } from "../utils/sanitize.js";
 
 const NOMINATIM_SEARCH_URL = "https://nominatim.openstreetmap.org/search";
-const BOUNDING_BOX_DELTA = 0.09; // ~10km radius around user coordinates
+const DEFAULT_RADIUS_KM = 5;
+const MIN_RADIUS_KM = 1;
+const MAX_RADIUS_KM = 10;
 const NOMINATIM_LIMIT = 30;
-const MIN_PRIMARY_RESULTS = 3;
 const REQUEST_TIMEOUT_MS = 10000;
-const CACHE_PREFIX = "ibadah_masjid_cache_v1_";
+const SEARCH_TERMS = ["juma masjid", "masjid", "mosque"];
+const MASJID_CACHE_PREFIX = "ibadah_masjid_cache_v2_";
+const PLACE_CACHE_PREFIX = "ibadah_place_cache_v1_";
 const EXCLUDED_NOMINATIM_CLASSES = new Set(["highway", "route", "waterway", "railway", "boundary"]);
 
 /**
@@ -42,13 +46,18 @@ async function fetchJsonWithTimeout(url, timeoutMs = REQUEST_TIMEOUT_MS) {
 }
 
 /**
- * Computes a Nominatim viewbox string: minLng,maxLat,maxLng,minLat.
+ * Computes a Nominatim viewbox string (minLng,maxLat,maxLng,minLat)
+ * for radiusKm around (lat, lng).
  */
-function buildNominatimViewbox(lat, lng, delta = BOUNDING_BOX_DELTA) {
-  const minLng = Math.max(-180, lng - delta);
-  const maxLat = Math.min(90, lat + delta);
-  const maxLng = Math.min(180, lng + delta);
-  const minLat = Math.max(-90, lat - delta);
+function buildNominatimViewbox(lat, lng, radiusKm) {
+  const deltaLat = radiusKm / 111.32;
+  const cosLat = Math.max(0.01, Math.cos(deg2rad(lat)));
+  const deltaLng = radiusKm / (111.32 * cosLat);
+
+  const minLng = Math.max(-180, lng - deltaLng);
+  const maxLat = Math.min(90, lat + deltaLat);
+  const maxLng = Math.min(180, lng + deltaLng);
+  const minLat = Math.max(-90, lat - deltaLat);
 
   return `${minLng.toFixed(6)},${maxLat.toFixed(6)},${maxLng.toFixed(6)},${minLat.toFixed(6)}`;
 }
@@ -67,9 +76,49 @@ async function queryNominatimTerm(term, viewbox) {
 }
 
 /**
+ * Geocodes a user-entered town or locality (e.g., "Manjeri, Perinthalmanna") via Nominatim.
+ * Caches resolved places in sessionStorage for instant repeat lookups.
+ */
+export async function geocodePlace(placeQuery) {
+  const cleanQuery = sanitizeText(placeQuery, 120);
+  if (!cleanQuery) {
+    throw new Error("Please enter a town, locality, or place name to search.");
+  }
+
+  const cacheKey = `${PLACE_CACHE_PREFIX}${cleanQuery.toLowerCase()}`;
+  const cachedPlace = readCachedPlace(cacheKey);
+  if (cachedPlace) {
+    return cachedPlace;
+  }
+
+  const url = `${NOMINATIM_SEARCH_URL}?format=json&q=${encodeURIComponent(cleanQuery)}&limit=1`;
+  const data = await fetchJsonWithTimeout(url, REQUEST_TIMEOUT_MS);
+  const first = Array.isArray(data) ? data[0] : null;
+
+  if (!first) {
+    throw new Error(`Could not find "${cleanQuery}". Try adding your district or state (e.g., "Manjeri, Kerala").`);
+  }
+
+  const lat = Number(first.lat);
+  const lng = Number(first.lon);
+  if (!isValidLatLng(lat, lng)) {
+    throw new Error(`Invalid coordinates returned for "${cleanQuery}".`);
+  }
+
+  const displayParts = typeof first.display_name === "string"
+    ? first.display_name.split(",").map(p => p.trim()).filter(Boolean)
+    : [];
+  const label = sanitizeText(displayParts.slice(0, 3).join(", ") || first.name || cleanQuery, 100) || cleanQuery;
+
+  const result = { lat, lng, label };
+  writeCachedPlace(cacheKey, result);
+  return result;
+}
+
+/**
  * Normalizes Nominatim results into mosque records with Haversine distance.
  */
-function parseNominatimResults(items, originLat, originLng) {
+function parseNominatimResults(items, originLat, originLng, maxRadiusKm) {
   const masjids = [];
 
   for (const item of items) {
@@ -80,6 +129,9 @@ function parseNominatimResults(items, originLat, originLng) {
     if (item.class && EXCLUDED_NOMINATIM_CLASSES.has(String(item.class).toLowerCase())) {
       continue;
     }
+
+    const distance = calculateDistance(originLat, originLng, mLat, mLng);
+    if (distance > maxRadiusKm) continue;
 
     const displayParts = typeof item.display_name === "string"
       ? item.display_name.split(",").map(part => part.trim()).filter(Boolean)
@@ -96,16 +148,14 @@ function parseNominatimResults(items, originLat, originLng) {
       address,
       lat: mLat,
       lng: mLng,
-      originLat,
-      originLng
+      distance
     }));
   }
 
   return masjids;
 }
 
-function buildMasjidRecord({ id, name, address, lat, lng, originLat, originLng }) {
-  const distance = calculateDistance(originLat, originLng, lat, lng);
+function buildMasjidRecord({ id, name, address, lat, lng, distance }) {
   return {
     id,
     name,
@@ -132,11 +182,11 @@ function deduplicateAndSortMasjids(masjids) {
   return unique.sort((a, b) => a.distance - b.distance);
 }
 
-function buildCacheKey(lat, lng) {
-  return `${CACHE_PREFIX}${lat.toFixed(3)}_${lng.toFixed(3)}`;
+function buildMasjidCacheKey(lat, lng, radiusKm) {
+  return `${MASJID_CACHE_PREFIX}${radiusKm}_${lat.toFixed(3)}_${lng.toFixed(3)}`;
 }
 
-function readCachedMasjids(cacheKey, originLat, originLng) {
+function readCachedMasjids(cacheKey, originLat, originLng, radiusKm) {
   try {
     if (typeof sessionStorage === "undefined") return null;
     const raw = sessionStorage.getItem(cacheKey);
@@ -151,14 +201,16 @@ function readCachedMasjids(cacheKey, originLat, originLng) {
       const mLng = Number(item?.lng);
       if (!isValidLatLng(mLat, mLng)) continue;
 
+      const distance = calculateDistance(originLat, originLng, mLat, mLng);
+      if (distance > radiusKm) continue;
+
       hydrated.push(buildMasjidRecord({
         id: sanitizeText(String(item.id || `${mLat}_${mLng}`), 80),
         name: sanitizeText(String(item.name || "Masjid / Mosque"), 100) || "Masjid / Mosque",
         address: sanitizeText(String(item.address || ""), 100),
         lat: mLat,
         lng: mLng,
-        originLat,
-        originLng
+        distance
       }));
     }
 
@@ -180,41 +232,61 @@ function writeCachedMasjids(cacheKey, masjids) {
   }
 }
 
+function readCachedPlace(cacheKey) {
+  try {
+    if (typeof sessionStorage === "undefined") return null;
+    const raw = sessionStorage.getItem(cacheKey);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    const lat = Number(parsed?.lat);
+    const lng = Number(parsed?.lng);
+    if (!isValidLatLng(lat, lng)) return null;
+    return {
+      lat,
+      lng,
+      label: sanitizeText(String(parsed?.label || ""), 100)
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedPlace(cacheKey, place) {
+  try {
+    if (typeof sessionStorage === "undefined" || !place) return;
+    sessionStorage.setItem(cacheKey, JSON.stringify(place));
+  } catch {
+    // Ignore storage quota or restricted-mode errors
+  }
+}
+
 /**
- * Searches nearby mosques around (lat, lng) using OpenStreetMap Nominatim API,
+ * Searches nearby mosques within radiusKm (default 5km) around (lat, lng)
+ * using OpenStreetMap Nominatim for "juma masjid", "masjid", and "mosque",
  * caching results in sessionStorage and returning an array sorted nearest-first.
  */
-export async function searchNearbyMasjids(lat, lng) {
+export async function searchNearbyMasjids(lat, lng, radiusKm = DEFAULT_RADIUS_KM) {
   if (!isValidLatLng(lat, lng)) {
     throw new Error("Invalid coordinates provided for Masjid search.");
   }
 
-  const cacheKey = buildCacheKey(lat, lng);
-  const cached = readCachedMasjids(cacheKey, lat, lng);
+  const clampedRadiusKm = Math.min(MAX_RADIUS_KM, Math.max(MIN_RADIUS_KM, Number(radiusKm) || DEFAULT_RADIUS_KM));
+  const cacheKey = buildMasjidCacheKey(lat, lng, clampedRadiusKm);
+  const cached = readCachedMasjids(cacheKey, lat, lng, clampedRadiusKm);
   if (cached) {
     return cached;
   }
 
-  const viewbox = buildNominatimViewbox(lat, lng, BOUNDING_BOX_DELTA);
-  let combinedResults = [];
+  const viewbox = buildNominatimViewbox(lat, lng, clampedRadiusKm);
+  const collected = [];
   let succeededCount = 0;
   let lastError = null;
 
-  try {
-    const mosqueItems = await queryNominatimTerm("mosque", viewbox);
-    succeededCount += 1;
-    combinedResults = deduplicateAndSortMasjids(parseNominatimResults(mosqueItems, lat, lng));
-  } catch (err) {
-    lastError = err;
-  }
-
-  // Run a second quick query with "masjid" if fewer than 3 results were found
-  if (combinedResults.length < MIN_PRIMARY_RESULTS) {
+  for (const term of SEARCH_TERMS) {
     try {
-      const masjidItems = await queryNominatimTerm("masjid", viewbox);
+      const items = await queryNominatimTerm(term, viewbox);
       succeededCount += 1;
-      const masjidResults = parseNominatimResults(masjidItems, lat, lng);
-      combinedResults = deduplicateAndSortMasjids([...combinedResults, ...masjidResults]);
+      collected.push(...parseNominatimResults(items, lat, lng, clampedRadiusKm));
     } catch (err) {
       lastError = err;
     }
@@ -224,8 +296,9 @@ export async function searchNearbyMasjids(lat, lng) {
     throw lastError;
   }
 
-  writeCachedMasjids(cacheKey, combinedResults);
-  return combinedResults;
+  const results = deduplicateAndSortMasjids(collected);
+  writeCachedMasjids(cacheKey, results);
+  return results;
 }
 
 /**
