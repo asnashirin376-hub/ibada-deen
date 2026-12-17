@@ -1,10 +1,10 @@
 // Masjid Locator Component
-// Interactive Leaflet Map + OpenStreetMap Overpass API to find & navigate to nearby Masjids within 5km
-import { searchNearbyMasjids, getDirectionsUrl } from "../services/mosqueFinder.js";
+// Interactive Leaflet Map + Two-Tier OpenStreetMap Search (Overpass + Nominatim) to find & navigate to nearby Masjids within 10km
+import { searchNearbyMasjids, getDirectionsUrl, getGoogleMapsSearchUrl } from "../services/mosqueFinder.js";
 import { Storage } from "../services/storage.js";
 import { escapeHtml, isValidLatLng } from "../utils/sanitize.js";
 
-const SEARCH_RADIUS_KM = 5;
+const SEARCH_RADIUS_KM = 10;
 
 export class MasjidTab {
   constructor(app) {
@@ -28,6 +28,11 @@ export class MasjidTab {
   render() {
     if (!this.container) return;
 
+    const savedLoc = Storage.getLocation();
+    const initialLat = isValidLatLng(this.activeLat, this.activeLng) ? this.activeLat : savedLoc.lat;
+    const initialLng = isValidLatLng(this.activeLat, this.activeLng) ? this.activeLng : savedLoc.lng;
+    const initialMapsSearchUrl = escapeHtml(getGoogleMapsSearchUrl(initialLat, initialLng));
+
     this.container.innerHTML = `
       <div class="space-y-4 max-w-4xl mx-auto pb-12">
         <!-- Header & Refresh GPS Controls -->
@@ -42,10 +47,20 @@ export class MasjidTab {
             </p>
           </div>
 
-          <div class="flex items-center gap-2 self-start sm:self-auto">
+          <div class="flex flex-wrap items-center gap-2 self-start sm:self-auto">
             <span class="px-2.5 py-1 rounded-xl bg-emerald-50 dark:bg-emerald-950/70 border border-emerald-200 dark:border-emerald-800 text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
               ${SEARCH_RADIUS_KM} km radius
             </span>
+            <a
+              id="btn-google-maps-masjids"
+              href="${initialMapsSearchUrl}"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="px-3.5 py-2 rounded-xl bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold border border-slate-200 dark:border-slate-700 inline-flex items-center gap-1.5 shadow-sm transition active-bounce"
+            >
+              <i data-lucide="external-link" class="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400"></i>
+              Search Masjids on Google Maps
+            </a>
             <button
               id="btn-refresh-gps"
               type="button"
@@ -219,6 +234,7 @@ export class MasjidTab {
         this.isGpsLive = true;
 
         this.updateGpsStatus(`GPS Active (±${Math.round(accuracy)} m)`, "active");
+        this.updateGoogleMapsShortcut(lat, lng);
         this.updateUserLocationOnMap(lat, lng, accuracy, true);
         this.fetchAndRenderMasjids(lat, lng);
       },
@@ -251,8 +267,15 @@ export class MasjidTab {
 
     this.updateGpsStatus(`Fallback: ${saved.cityName || "Saved Location"}`, "warning");
     this.setBanner(message, "warning", false);
+    this.updateGoogleMapsShortcut(saved.lat, saved.lng);
     this.updateUserLocationOnMap(saved.lat, saved.lng, null, false);
     this.fetchAndRenderMasjids(saved.lat, saved.lng);
+  }
+
+  updateGoogleMapsShortcut(lat, lng) {
+    const shortcutBtn = this.container?.querySelector("#btn-google-maps-masjids");
+    if (!shortcutBtn) return;
+    shortcutBtn.setAttribute("href", getGoogleMapsSearchUrl(lat, lng));
   }
 
   updateUserLocationOnMap(lat, lng, accuracy, isLive) {
@@ -322,6 +345,9 @@ export class MasjidTab {
   async fetchAndRenderMasjids(lat, lng) {
     if (this.isLoadingMasjids) return;
     this.isLoadingMasjids = true;
+    if (this.isGpsLive) {
+      this.setBanner("");
+    }
     this.renderMasjidListLoading(`Searching mosques within ${SEARCH_RADIUS_KM} km...`);
 
     try {
