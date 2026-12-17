@@ -1,12 +1,18 @@
 // Masjid Locator Component
-// Interactive Leaflet Map + OpenStreetMap Nominatim Search to find & navigate to nearby Juma Masjids within 3-5km
+// Interactive Leaflet Map + OpenStreetMap Nominatim Search to find & navigate to nearby Juma Masjids (5km - 50km)
 import { searchNearbyMasjids, geocodePlace, getDirectionsUrl, getGoogleMapsSearchUrl } from "../services/mosqueFinder.js";
 import { Storage } from "../services/storage.js";
 import { escapeHtml, isValidLatLng } from "../utils/sanitize.js";
 
-const DEFAULT_RADIUS_KM = 5;
-const RADIUS_OPTIONS_KM = [3, 5];
+const DEFAULT_RADIUS_KM = 10;
+const RADIUS_OPTIONS_KM = [5, 10, 25, 50];
 const COARSE_GPS_THRESHOLD_M = 2000;
+const RADIUS_ZOOM_LEVELS = {
+  5: 14,
+  10: 13,
+  25: 11,
+  50: 10
+};
 
 export class MasjidTab {
   constructor(app) {
@@ -18,6 +24,7 @@ export class MasjidTab {
     this.mosqueMarkers = new Map();
     this.masjids = [];
     this.searchRadiusKm = DEFAULT_RADIUS_KM;
+    this.effectiveRadiusKm = DEFAULT_RADIUS_KM;
     this.activeLat = null;
     this.activeLng = null;
     this.activePlaceLabel = "";
@@ -25,6 +32,7 @@ export class MasjidTab {
     this.isGpsLive = false;
     this.isLoadingGps = false;
     this.isSearchingPlace = false;
+    this.bannerType = "";
     this.searchToken = 0;
   }
 
@@ -51,21 +59,6 @@ export class MasjidTab {
           </div>
 
           <div class="flex flex-wrap items-center gap-2 self-start sm:self-auto">
-            <div class="inline-flex items-center p-0.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/70 border border-emerald-200 dark:border-emerald-800" role="group" aria-label="Search radius">
-              ${RADIUS_OPTIONS_KM.map(km => `
-                <button
-                  type="button"
-                  data-radius-km="${km}"
-                  class="btn-radius-option px-2.5 py-1 rounded-lg text-[11px] font-bold transition ${
-                    this.searchRadiusKm === km
-                      ? "bg-emerald-600 text-white shadow-sm"
-                      : "text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100/70 dark:hover:bg-emerald-900/50"
-                  }"
-                >
-                  ${km} km
-                </button>
-              `).join("")}
-            </div>
             <a
               id="btn-google-maps-masjids"
               href="${initialMapsSearchUrl}"
@@ -87,30 +80,53 @@ export class MasjidTab {
           </div>
         </div>
 
-        <!-- Manual Town / Area Search Bar -->
-        <form
-          id="masjid-place-search-form"
-          class="p-3 sm:p-3.5 bg-white dark:bg-slate-800/95 border border-slate-200 dark:border-slate-700 rounded-2xl flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shadow-sm"
-        >
-          <div class="relative flex-1">
-            <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
-            <input
-              id="masjid-place-input"
-              type="search"
-              autocomplete="off"
-              placeholder="Search town/place, e.g., Manjeri, Kozhikode..."
-              class="w-full pl-10 pr-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-700 text-xs sm:text-sm text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/50 focus:border-emerald-500"
-            />
-          </div>
-          <button
-            id="btn-search-place"
-            type="submit"
-            class="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 shadow-sm transition active-bounce shrink-0"
+        <!-- Manual Town / Area Search Bar & Radius Selector Pills -->
+        <div class="p-3 sm:p-3.5 bg-white dark:bg-slate-800/95 border border-slate-200 dark:border-slate-700 rounded-2xl space-y-2.5 shadow-sm">
+          <form
+            id="masjid-place-search-form"
+            class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2"
           >
-            <i data-lucide="map-pinned" class="w-3.5 h-3.5"></i>
-            Find Masjids
-          </button>
-        </form>
+            <div class="relative flex-1">
+              <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
+              <input
+                id="masjid-place-input"
+                type="search"
+                autocomplete="off"
+                placeholder="Search town/place, e.g., Manjeri, Kozhikode..."
+                class="w-full pl-10 pr-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-700 text-xs sm:text-sm text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/50 focus:border-emerald-500"
+              />
+            </div>
+            <button
+              id="btn-search-place"
+              type="submit"
+              class="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 shadow-sm transition active-bounce shrink-0"
+            >
+              <i data-lucide="map-pinned" class="w-3.5 h-3.5"></i>
+              Find Masjids
+            </button>
+          </form>
+
+          <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+            <span class="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+              Search Radius (auto-expands if sparse):
+            </span>
+            <div class="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-emerald-50 dark:bg-emerald-950/70 border border-emerald-200 dark:border-emerald-800" role="group" aria-label="Search radius">
+              ${RADIUS_OPTIONS_KM.map(km => `
+                <button
+                  type="button"
+                  data-radius-km="${km}"
+                  class="btn-radius-option px-2.5 py-1 rounded-lg text-[11px] font-bold transition ${
+                    this.searchRadiusKm === km
+                      ? "bg-emerald-600 text-white shadow-sm"
+                      : "text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100/70 dark:hover:bg-emerald-900/50"
+                  }"
+                >
+                  ${km} km
+                </button>
+              `).join("")}
+            </div>
+          </div>
+        </div>
 
         <!-- Fallback / Error / Info Banner -->
         <div id="masjid-alert-banner" class="hidden rounded-2xl p-3.5 text-xs font-medium flex items-start justify-between gap-3 border">
@@ -187,7 +203,7 @@ export class MasjidTab {
     });
   }
 
-  updateRadiusControls() {
+  updateRadiusControls(displayRadiusKm = this.searchRadiusKm) {
     this.container?.querySelectorAll(".btn-radius-option").forEach(btn => {
       const km = Number(btn.getAttribute("data-radius-km"));
       const isSelected = km === this.searchRadiusKm;
@@ -200,7 +216,7 @@ export class MasjidTab {
 
     const subtitleEl = this.container?.querySelector("#masjid-radius-subtitle");
     if (subtitleEl) {
-      subtitleEl.textContent = `Sorted by closest distance within ${this.searchRadiusKm} km`;
+      subtitleEl.textContent = `Sorted by closest distance within ${displayRadiusKm} km`;
     }
   }
 
@@ -304,10 +320,12 @@ export class MasjidTab {
     if (!banner || !textEl) return;
 
     if (!message) {
+      this.bannerType = "";
       banner.classList.add("hidden");
       return;
     }
 
+    this.bannerType = type;
     textEl.textContent = message;
     banner.className = "rounded-2xl p-3.5 text-xs font-medium flex items-start justify-between gap-3 border";
 
@@ -424,7 +442,8 @@ export class MasjidTab {
     if (!this.map || typeof L === "undefined") return;
 
     const userPos = [lat, lng];
-    this.map.setView(userPos, 14);
+    const zoom = RADIUS_ZOOM_LEVELS[this.searchRadiusKm] ?? 13;
+    this.map.setView(userPos, zoom);
 
     if (this.userMarker) {
       this.map.removeLayer(this.userMarker);
@@ -486,13 +505,37 @@ export class MasjidTab {
 
   async fetchAndRenderMasjids(lat, lng, expectedToken = null) {
     const activeToken = expectedToken ?? ++this.searchToken;
+    this.effectiveRadiusKm = this.searchRadiusKm;
+    if (this.bannerType === "info" || this.bannerType === "error") {
+      this.setBanner("");
+    }
+    this.updateRadiusControls(this.searchRadiusKm);
     this.renderMasjidListLoading(`Searching Juma Masjids & mosques within ${this.searchRadiusKm} km...`);
 
     try {
-      const results = await searchNearbyMasjids(lat, lng, this.searchRadiusKm);
+      const { masjids, effectiveRadiusKm, autoExpanded } = await searchNearbyMasjids(lat, lng, this.searchRadiusKm);
       if (activeToken !== this.searchToken) return;
 
-      this.masjids = results;
+      this.masjids = masjids;
+      this.effectiveRadiusKm = effectiveRadiusKm;
+      this.updateRadiusControls(effectiveRadiusKm);
+
+      if (autoExpanded) {
+        const bannerEl = this.container?.querySelector("#masjid-alert-banner");
+        if (bannerEl?.classList.contains("hidden")) {
+          this.setBanner(
+            `No mosques found within ${this.searchRadiusKm} km — auto-expanded search to ${effectiveRadiusKm} km.`,
+            "info",
+            false
+          );
+        }
+        if (this.map) {
+          this.map.setView([lat, lng], RADIUS_ZOOM_LEVELS[effectiveRadiusKm] ?? 11);
+        }
+      } else if (this.map) {
+        this.map.setView([lat, lng], RADIUS_ZOOM_LEVELS[this.searchRadiusKm] ?? 13);
+      }
+
       this.renderMosqueMarkers();
       this.renderMasjidList();
     } catch (err) {
@@ -595,8 +638,8 @@ export class MasjidTab {
     if (this.masjids.length === 0) {
       listEl.innerHTML = `
         <div class="py-10 text-center space-y-1">
-          <p class="text-sm font-bold text-slate-700 dark:text-slate-200">No mosques found within ${this.searchRadiusKm} km</p>
-          <p class="text-xs text-slate-500 dark:text-slate-400">Try switching to 5 km, searching your nearby town above, or tapping Search Masjids on Google Maps.</p>
+          <p class="text-sm font-bold text-slate-700 dark:text-slate-200">No mosques found within ${this.effectiveRadiusKm} km</p>
+          <p class="text-xs text-slate-500 dark:text-slate-400">Try searching a nearby major town above, or tap Search Masjids on Google Maps.</p>
         </div>
       `;
       return;
