@@ -358,7 +358,7 @@ export class TasbeehTab {
     if (!triggeredCelebration) {
       this.refreshHistorySection();
       this.showInlineToast(
-        `Added ${addVal.toLocaleString()}. Total count: ${this.currentCount.toLocaleString()}.`
+        `Added ${addVal.toLocaleString()} to count! Total: ${this.currentCount.toLocaleString()}`
       );
     }
 
