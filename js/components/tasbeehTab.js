@@ -294,36 +294,44 @@ export class TasbeehTab {
   applyManualCount(rawValue) {
     const trimmed = String(rawValue ?? "").trim();
     if (!/^\d+$/.test(trimmed)) {
-      this.showInlineToast("Please enter a valid whole number between 0 and 1,000,000.", "error");
+      this.showInlineToast("Please enter a valid whole number between 1 and 1,000,000.", "error");
       return false;
     }
 
-    const val = Number(trimmed);
-    if (!Number.isSafeInteger(val) || val < 0 || val > MAX_TARGET) {
-      this.showInlineToast("Please enter a valid whole number between 0 and 1,000,000.", "error");
+    const enteredValue = Number(trimmed);
+    if (!Number.isSafeInteger(enteredValue) || enteredValue < 1 || enteredValue > MAX_TARGET) {
+      this.showInlineToast("Please enter a valid whole number between 1 and 1,000,000.", "error");
       return false;
     }
 
-    const previousCount = this.currentCount;
-    this.currentCount = val;
-    if (val < this.currentTarget) {
-      this.isCompletedAlertShown = false;
-    }
-    if (val === 0) {
-      this.currentSessionId = null;
-      Storage.saveDhikrCount(this.activeDhikrId, 0);
-      this.render();
-      this.showInlineToast("Counter reset to 0.");
-      return true;
+    if (this.currentCount + enteredValue > MAX_TARGET) {
+      const maxAddable = MAX_TARGET - this.currentCount;
+      this.showInlineToast(
+        `Adding ${enteredValue.toLocaleString()} exceeds the maximum count of ${MAX_TARGET.toLocaleString()} (max addable: ${maxAddable.toLocaleString()}).`,
+        "error"
+      );
+      return false;
     }
 
-    const delta = Math.max(0, val - previousCount);
-    this.saveProgressAndCheckCompletion({ isNewTap: false, delta });
-    this.render();
+    this.currentCount += enteredValue;
 
-    if (val < this.currentTarget) {
-      this.showInlineToast(`Count updated to ${val.toLocaleString()}.`);
+    const manualInput = this.container.querySelector("#input-manual-count");
+    if (manualInput) {
+      manualInput.value = "";
     }
+
+    const wasAlertShown = this.isCompletedAlertShown;
+    this.updateCounterVisuals();
+    this.saveProgressAndCheckCompletion({ isNewTap: false, delta: enteredValue });
+
+    const triggeredCelebration = this.currentCount >= this.currentTarget && !wasAlertShown;
+    if (!triggeredCelebration) {
+      this.refreshHistorySection();
+      this.showInlineToast(
+        `Added ${enteredValue.toLocaleString()}. Total count: ${this.currentCount.toLocaleString()}.`
+      );
+    }
+
     return true;
   }
 
@@ -1127,9 +1135,9 @@ export class TasbeehTab {
                 <input
                   id="input-manual-count"
                   type="number"
-                  min="0"
+                  min="1"
                   max="${MAX_TARGET}"
-                  placeholder="Enter count"
+                  placeholder="Add count"
                   class="px-3 py-2 text-sm bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl w-36 text-center focus:outline-none focus:border-emerald-500"
                 />
                 <button id="btn-save-manual-count" type="button" class="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold rounded-xl transition">
