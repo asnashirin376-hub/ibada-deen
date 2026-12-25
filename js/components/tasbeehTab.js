@@ -107,8 +107,11 @@ export class TasbeehTab {
     this.celebrationTimer = null;
     this.toastTimer = null;
     this.keydownHandler = null;
+    this.delegatedClickHandler = null;
+    this.delegatedKeydownHandler = null;
 
     this.syncActiveDhikrState();
+    this.bindDelegatedManualCountEvents();
   }
 
   getAllDhikrs() {
@@ -291,44 +294,71 @@ export class TasbeehTab {
     this.render();
   }
 
+  bindDelegatedManualCountEvents() {
+    if (!this.container) {
+      this.container = document.getElementById("tab-tasbeeh");
+    }
+    if (!this.container) return;
+
+    if (!this.delegatedClickHandler) {
+      this.delegatedClickHandler = e => {
+        const saveBtn = e.target?.closest?.("#btn-save-manual-count");
+        if (!saveBtn || !this.container.contains(saveBtn)) return;
+        e.preventDefault();
+        const input = this.container.querySelector("#input-manual-count");
+        if (!input) return;
+        this.applyManualCount(input.value);
+      };
+      this.container.addEventListener("click", this.delegatedClickHandler);
+    }
+
+    if (!this.delegatedKeydownHandler) {
+      this.delegatedKeydownHandler = e => {
+        if (e.key !== "Enter") return;
+        const input = e.target?.closest?.("#input-manual-count");
+        if (!input || !this.container.contains(input)) return;
+        e.preventDefault();
+        this.applyManualCount(input.value);
+      };
+      this.container.addEventListener("keydown", this.delegatedKeydownHandler);
+    }
+  }
+
   applyManualCount(rawValue) {
-    const trimmed = String(rawValue ?? "").trim();
-    if (!/^\d+$/.test(trimmed)) {
+    const addVal = parseInt(String(rawValue ?? "").trim(), 10);
+    if (!Number.isSafeInteger(addVal) || addVal <= 0 || addVal > MAX_TARGET) {
       this.showInlineToast("Please enter a valid whole number between 1 and 1,000,000.", "error");
       return false;
     }
 
-    const enteredValue = Number(trimmed);
-    if (!Number.isSafeInteger(enteredValue) || enteredValue < 1 || enteredValue > MAX_TARGET) {
-      this.showInlineToast("Please enter a valid whole number between 1 and 1,000,000.", "error");
-      return false;
-    }
-
-    if (this.currentCount + enteredValue > MAX_TARGET) {
-      const maxAddable = MAX_TARGET - this.currentCount;
+    const baseCount = Number(this.currentCount) || 0;
+    if (baseCount + addVal > MAX_TARGET) {
+      const maxAddable = MAX_TARGET - baseCount;
       this.showInlineToast(
-        `Adding ${enteredValue.toLocaleString()} exceeds the maximum count of ${MAX_TARGET.toLocaleString()} (max addable: ${maxAddable.toLocaleString()}).`,
+        `Adding ${addVal.toLocaleString()} exceeds the maximum count of ${MAX_TARGET.toLocaleString()} (max addable: ${maxAddable.toLocaleString()}).`,
         "error"
       );
       return false;
     }
 
-    this.currentCount += enteredValue;
+    this.currentCount = baseCount + addVal;
 
-    const manualInput = this.container.querySelector("#input-manual-count");
+    const manualInput = this.container?.querySelector("#input-manual-count");
     if (manualInput) {
       manualInput.value = "";
     }
 
+    console.log("[Tasbeeh] Added manual count:", addVal, "-> New total:", this.currentCount);
+
     const wasAlertShown = this.isCompletedAlertShown;
     this.updateCounterVisuals();
-    this.saveProgressAndCheckCompletion({ isNewTap: false, delta: enteredValue });
+    this.saveProgressAndCheckCompletion({ isNewTap: false, delta: addVal });
 
     const triggeredCelebration = this.currentCount >= this.currentTarget && !wasAlertShown;
     if (!triggeredCelebration) {
       this.refreshHistorySection();
       this.showInlineToast(
-        `Added ${enteredValue.toLocaleString()}. Total count: ${this.currentCount.toLocaleString()}.`
+        `Added ${addVal.toLocaleString()}. Total count: ${this.currentCount.toLocaleString()}.`
       );
     }
 
@@ -1330,18 +1360,8 @@ export class TasbeehTab {
       this.hideCelebrationBanner();
     });
 
-    // Manual Count Entry
-    const manualInput = this.container.querySelector("#input-manual-count");
-    const saveManualBtn = this.container.querySelector("#btn-save-manual-count");
-    saveManualBtn?.addEventListener("click", () => {
-      if (manualInput) this.applyManualCount(manualInput.value);
-    });
-    manualInput?.addEventListener("keydown", e => {
-      if (e.key === "Enter") {
-        e.preventDefault();
-        this.applyManualCount(manualInput.value);
-      }
-    });
+    // Manual Count Entry is handled via event delegation on this.container (see bindDelegatedManualCountEvents)
+    this.bindDelegatedManualCountEvents();
 
     // History Filters & Clear
     this.container.querySelectorAll(".btn-history-filter").forEach(btn => {
@@ -1505,6 +1525,14 @@ export class TasbeehTab {
     if (this.keydownHandler) {
       document.removeEventListener("keydown", this.keydownHandler);
       this.keydownHandler = null;
+    }
+    if (this.delegatedClickHandler && this.container) {
+      this.container.removeEventListener("click", this.delegatedClickHandler);
+      this.delegatedClickHandler = null;
+    }
+    if (this.delegatedKeydownHandler && this.container) {
+      this.container.removeEventListener("keydown", this.delegatedKeydownHandler);
+      this.delegatedKeydownHandler = null;
     }
   }
 }
