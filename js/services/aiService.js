@@ -1,466 +1,385 @@
-// Islamic AI Companion Service powered by Google Gemini API
+// Islamic AI Companion Service
+// Offline-first built-in knowledge base (English & Malayalam) + fast Gemini fallback
 import { Storage } from "./storage.js";
 import { sanitizeMultilineText } from "../utils/sanitize.js";
 
+// Admin default key: replace with your real Gemini API key for online fallback.
+// Clients never need to enter an API key; common Islamic questions work 100% offline.
+const DEFAULT_API_KEY = "YOUR_GEMINI_API_KEY_HERE";
+const PLACEHOLDER_API_KEY = "YOUR_GEMINI_API_KEY_HERE";
+
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
-const REQUEST_TIMEOUT_MS = 45000;
-const MAX_RETRY_ATTEMPTS = 3;
-const RETRY_BASE_DELAY_MS = 1000;
-const SESSION_MODEL_CACHE_KEY = "ibadah_gemini_model_cache";
-const MODEL_CACHE_VERSION = 2;
+const GEMINI_MODEL = "gemini-3.5-flash";
+const REQUEST_TIMEOUT_MS = 8000;
 
-const EXCLUDED_MODEL_PATTERN = /(embedding|aqa|imagen|veo|tts|audio|live|robotics|computer-use|image-generation|deep-research)/i;
-const SKIPPED_MODEL_PATTERN = /^gemini-(1\.5|2\.0|2\.5)\b/i;
+const ISLAMIC_SYSTEM_INSTRUCTION =
+  "Give brief, clear, authentic Islamic answers in 3-4 short sentences based on mainstream Quran and Sunnah. Reply in Malayalam if the user writes in Malayalam; otherwise reply in English.";
 
-let discoveredModelsCache = {
-  apiKey: "",
-  models: []
-};
-
-class GeminiApiError extends Error {
-  constructor(message, status = 0, { retryAfter = "", stage = "" } = {}) {
-    super(message);
-    this.name = "GeminiApiError";
-    this.status = status;
-    this.retryAfter = retryAfter;
-    this.stage = stage;
+const DAILY_REMINDERS = [
+  {
+    en: "**Daily Spiritual Reminder**\n\"Verily, with every hardship comes ease.\" (Quran 94:6)\nNo difficulty lasts forever. Pause for a moment today, say **Alhamdulillah** three times, and trust that Allah is preparing better for you.",
+    ml: "**ഇന്നത്തെ ആത്മീയ ഓർമ്മപ്പെടുത്തൽ**\n\"നിശ്ചയമായും ഓരോ പ്രയാസത്തിനൊപ്പവും എളുപ്പമുണ്ട്.\" (ഖുർആൻ 94:6)\nഒരു ബുദ്ധിമുട്ടും ശാശ്വതമല്ല. ഇന്ന് ഒരു നിമിഷം നിർത്തി മൂന്നു തവണ **അൽഹംദുലില്ലാഹ്** എന്ന് പറഞ്ഞ് അല്ലാഹുവിൽ ഭരമേൽപ്പിക്കുക."
+  },
+  {
+    en: "**Daily Spiritual Reminder**\nThe Prophet (peace be upon him) said: \"The most beloved deeds to Allah are those done consistently, even if they are small.\" (Sahih al-Bukhari)\nProtect your five daily prayers and add one small good deed today.",
+    ml: "**ഇന്നത്തെ ആത്മീയ ഓർമ്മപ്പെടുത്തൽ**\n\"ചെറുതാണെങ്കിലും സ്ഥിരമായി ചെയ്യുന്ന സൽക്കർമ്മങ്ങളാണ് അല്ലാഹുവിന് ഏറ്റവും പ്രിയപ്പെട്ടത്.\" (ബുഖാരി)\nഅഞ്ച് നേരത്തെ നിസ്കാരം സമയനിഷ്ഠയോടെ നിർവഹിച്ച് ഇന്ന് ഒരു ചെറിയ നല്ല കാര്യം കൂടി ചേർക്കുക."
+  },
+  {
+    en: "**Daily Spiritual Reminder**\n\"So remember Me; I will remember you.\" (Quran 2:152)\nKeep your tongue moist with **SubhanAllah, Alhamdulillah, and Allahu Akbar** today—every remembrance brings calm to the heart.",
+    ml: "**ഇന്നത്തെ ആത്മീയ ഓർമ്മപ്പെടുത്തൽ**\n\"അതിനാൽ നിങ്ങൾ എന്നെ ഓർക്കുക; ഞാൻ നിങ്ങളെയും ഓർക്കും.\" (ഖുർആൻ 2:152)\nഇന്ന് **സുബ്ഹാനല്ലാഹ്, അൽഹംദുലില്ലാഹ്, അല്ലാഹു അക്ബർ** എന്ന് ചൊല്ലി ഹൃദയത്തിന് സമാധാനം നേടുക."
   }
+];
+
+/**
+ * Rich built-in offline Islamic Knowledge Base (English & Malayalam).
+ * Matched locally in 0ms with zero internet required.
+ */
+const OFFLINE_KNOWLEDGE_BASE = [
+  {
+    id: "greeting",
+    exactPhrases: ["hi", "hello", "hey", "salam", "salaam", "assalamu alaikum", "as-salamu alaykum", "assalam o alaikum", "അസ്സലാമു അലൈക്കും", "സലാം"],
+    keywords: ["assalamu alaikum", "assalamualaykum", "salamu alaykum", "അസ്സലാമു അലൈക്കും"],
+    weight: 4,
+    en: "**Wa Alaykum Assalam wa Rahmatullahi wa Barakatuh!**\nHow can I help you today? You can ask me for authentic Duas, Dhikr benefits, prayer tips, or daily reminders—even offline.",
+    ml: "**വ അലൈക്കും അസ്സലാം വ റഹ്മതുല്ലാഹി വ ബറകാതുഹ്!**\nഇന്ന് എനിക്ക് നിങ്ങളെ എങ്ങനെ സഹായിക്കാനാകും? പ്രാർത്ഥനകൾ (ദുആ), ദിക്റിന്റെ പുണ്യങ്ങൾ, നിസ്കാര വിവരങ്ങൾ, അല്ലെങ്കിൽ ഇന്നത്തെ ഓർമ്മപ്പെടുത്തൽ എന്നിവ ഇന്റർനെറ്റ് ഇല്ലാതെ തന്നെ ചോദിക്കാം."
+  },
+  {
+    id: "peace_anxiety",
+    exactPhrases: [
+      "dua for peace of heart",
+      "give me an authentic dua for peace of heart",
+      "മനസ്സമാധാനത്തിനുള്ള ദുആ"
+    ],
+    keywords: [
+      "peace", "anxiety", "anxious", "stress", "worried", "worry", "sad", "sadness",
+      "depressed", "depression", "panic", "peace of heart", "calm heart", "calm", "relief", "distress",
+      "tension", "fear", "overwhelmed", "grief",
+      "സമാധാനം", "മനസ്സമാധാനം", "വിഷമം", "സങ്കടം", "ആകുലത", "ഭയം", "ടെൻഷൻ", "സമാധാന",
+      "manassamadhanam", "samadhanam", "sankadam", "vishamam"
+    ],
+    weight: 3,
+    en: "**Dua for Peace & Relief from Anxiety**\nاللَّهُمَّ إِنِّي أَعُوذُ بِكَ مِنَ الْهَمِّ وَالْحَزَنِ\n*Allahumma inni a'udhu bika minal-hammi wal-hazan.*\n\"O Allah, I seek refuge in You from anxiety and sorrow.\" (Sahih al-Bukhari)\n\nRemember: *\"Verily, in the remembrance of Allah do hearts find rest.\"* (Quran 13:28). Breathe calmly and repeat **Hasbunallahu wa ni'mal Wakeel**.",
+    ml: "**മനസ്സമാധാനത്തിനും വിഷമം മാറാനുമുള്ള ദുആ**\nاللَّهُمَّ إِنِّي أَعُوذُ بِكَ مِنَ الْهَمِّ وَالْحَزَنِ\n*അല്ലാഹുമ്മ ഇന്നീ അഊദുബിക മിനൽ ഹമ്മി വൽ ഹസൻ.*\n\"അല്ലാഹുവേ, ആകുലതയിൽ നിന്നും സങ്കടത്തിൽ നിന്നും ഞാൻ നിന്നിൽ അഭയം തേടുന്നു.\" (ബുഖാരി)\n\n\"അറിയുക, അല്ലാഹുവിനെ ഓർക്കുന്നതുകൊണ്ടാണ് ഹൃദയങ്ങൾക്ക് സമാധാനം ലഭിക്കുന്നത്.\" (ഖുർആൻ 13:28). **ഹസ്ബുനല്ലാഹു വ നിഅ്മൽ വകീൽ** എന്ന് പതിവായി ചൊല്ലുക."
+  },
+  {
+    id: "bismillah",
+    keywords: [
+      "bismillah", "bismillahir", "bismi", "basmalah", "benefit of bismillah", "bismillah benefits",
+      "ബിസ്മില്ലാഹ്", "ബിസ്മി", "ബിസ്മില്ലാ"
+    ],
+    weight: 3,
+    en: "**Benefits of Saying Bismillah**\nبِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ\n*Bismillahir-Rahmanir-Rahim* — \"In the name of Allah, the Most Gracious, the Most Merciful.\"\n\nStarting daily tasks with **Bismillah** brings **Barakah (blessing)** into your work, protects the action from Shaytan, and keeps your heart mindful of Allah. Even before eating, driving, or studying, begin with **Bismillah**.",
+    ml: "**ബിസ്മില്ലാഹ് ചൊല്ലുന്നതിന്റെ പുണ്യങ്ങൾ**\nبِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ\n\"പരമകാരുണികനും കരുണാനിധിയുമായ അല്ലാഹുവിന്റെ നാമത്തിൽ.\"\n\nഓരോ നല്ല കാര്യവും **ബിസ്മില്ലാഹ്** ചൊല്ലി തുടങ്ങുന്നത് അതിൽ **ബറക്കത്ത് (അനുഗ്രഹം)** വർദ്ധിപ്പിക്കുകയും ശൈത്താന്റെ ശല്യത്തിൽ നിന്ന് സംരക്ഷണം നൽകുകയും ചെയ്യുന്നു. ഭക്ഷണം കഴിക്കുന്നതിനും പഠനത്തിനും ജോലിക്കും മുമ്പ് ബിസ്മില്ലാഹ് ചൊല്ലുന്നത് സുന്നത്താണ്."
+  },
+  {
+    id: "adhkar",
+    keywords: [
+      "adhkar", "azkar", "morning dhikr", "evening dhikr", "morning adhkar", "evening adhkar",
+      "morning and evening", "subah", "masa", "daily dhikr",
+      "രാവിലെയുള്ള ദിക്ർ", "വൈകുന്നേരത്തെ ദിക്ർ", "ദിക്റുകൾ", "അദ്കാർ", "അസ്കാർ", "പ്രഭാത ദിക്ർ", "സായാഹ്ന ദിക്ർ"
+    ],
+    weight: 3,
+    en: "**Essential Morning & Evening Adhkar**\n1. **Ayatul Kursi** (Quran 2:255) — once for protection.\n2. **Surah Al-Ikhlas, Al-Falaq & An-Nas** — 3 times each.\n3. **SubhanAllahi wa bihamdihi** — 100 times for sins to be forgiven.\n4. **Sayyidul Istighfar** — once in the morning and evening.\n\nRecite them after **Fajr** and **Asr/Maghrib** for daily peace and protection.",
+    ml: "**രാവിലെയും വൈകുന്നേരവും ചൊല്ലേണ്ട പ്രധാന അദ്കാറുകൾ**\n1. **ആയത്തുൽ കുർസി** (ഖുർആൻ 2:255) — 1 തവണ (സംരക്ഷണത്തിന്).\n2. **സൂറത്തുൽ ഇഖ്‌ലാസ്, ഫലഖ്, നാസ്** — 3 തവണ വീതം.\n3. **സുബ്ഹാനല്ലാഹി വബിഹംദിഹി** — 100 തവണ.\n4. **സയ്യിദുൽ ഇസ്തിഗ്ഫാർ** — രാവിലെയും വൈകുന്നേരവും 1 തവണ.\n\n**ഫജ്ർ** നമസ്കാരത്തിന് ശേഷവും **അസ്ർ/മഗ്‌രിബ്** സമയത്തും ഇവ പതിവാക്കുന്നത് വലിയ സംരക്ഷണവും സമാധാനവും നൽകുന്നു."
+  },
+  {
+    id: "parents_dua",
+    exactPhrases: ["dua for parents", "parents dua"],
+    keywords: [
+      "parent", "parents", "mother", "father", "mom", "dad", "amma", "uppa", "umma", "abba", "baba",
+      "മാതാപിതാക്കൾ", "ഉമ്മ", "ഉപ്പ", "മാതാവിന്", "പിതാവിന്", "mathapithakkal"
+    ],
+    weight: 3,
+    en: "**Dua for Parents (Quran 17:24)**\nرَّبِّ ارْحَمْهُمَا كَمَا رَبَّيَانِي صَغِيرًا\n*Rabbir hamhuma kama rabbayani sagheera.*\n\"My Lord, have mercy upon them as they brought me up when I was small.\"\n\nReciting this Dua regularly—especially after Salah—is one of the best ways to honor your parents, whether living or passed away.",
+    ml: "**മാതാപിതാക്കൾക്ക് വേണ്ടിയുള്ള ദുആ (ഖുർആൻ 17:24)**\nرَّبِّ ارْحَمْهُمَا كَمَا رَبَّيَانِي صَغِيرًا\n*റബ്ബിർ ഹംഹുമാ കമാ റബ്ബയാനീ സഗീറാ.*\n\"എന്റെ രക്ഷിതാവേ, ചെറുപ്പത്തിൽ എന്നെ പോറ്റിവളർത്തിയതുപോലെ അവർ ഇരുവർക്കും നീ കരുണ ചെയ്യേണമേ.\"\n\nഓരോ നിസ്കാരത്തിന് ശേഷവും മാതാപിതാക്കൾക്കായി ഈ ദുആ ചെയ്യുന്നത് വളരെ പുണ്യകരമാണ്."
+  },
+  {
+    id: "travel_dua",
+    exactPhrases: ["travel dua", "dua for travel", "journey dua"],
+    keywords: [
+      "travel", "travelling", "traveling", "journey", "trip", "driving", "drive", "flight", "safar",
+      "യാത്ര", "യാത്രാ", "സഫർ", "ഡ്രൈവിംഗ്", "yathra"
+    ],
+    weight: 3,
+    en: "**Authentic Travel Dua (Quran 43:13–14)**\nسُبْحَانَ الَّذِي سَخَّرَ لَنَا هَٰذَا وَمَا كُنَّا لَهُ مُقْرِنِينَ وَإِنَّا إِلَىٰ رَبِّنَا لَمُنقَلِبُونَ\n*Subhanalladhi sakhkhara lana hadha wa ma kunna lahu muqrineen, wa inna ila Rabbina lamunqaliboon.*\n\"Glory be to Him who has subjected this to us, and we could not have subdued it ourselves. And indeed, to our Lord we will surely return.\"",
+    ml: "**യാത്രാ ദുആ (ഖുർആൻ 43:13–14)**\nسُبْحَانَ الَّذِي سَخَّرَ لَنَا هَٰذَا وَمَا كُنَّا لَهُ مُقْرِنِينَ وَإِنَّا إِلَىٰ رَبِّنَا لَمُنقَلِبُونَ\n*സുബ്ഹാനല്ലദീ സഖ്ഖറ ലനാ ഹാദാ വമാ കുന്നാ ലഹു മുഖ്‌രിനീൻ, വ ഇന്നാ ഇലാ റബ്ബിനാ ലമുൻഖലിബൂൻ.*\n\"ഇതിനെ ഞങ്ങൾക്ക് അധീനമാക്കിത്തന്നവൻ പരിശുദ്ധനാകുന്നു; ഞങ്ങൾക്ക് ഇതിനെ കീഴ്പ്പെടുത്താൻ കഴിയുമായിരുന്നില്ല. നിശ്ചയമായും ഞങ്ങൾ നമ്മുടെ രക്ഷിതാവിങ്കലേക്കാണ് മടങ്ങുന്നത്.\""
+  },
+  {
+    id: "istighfar",
+    exactPhrases: ["istighfar", "dua for forgiveness", "astaghfirullah"],
+    keywords: [
+      "istighfar", "istigfar", "astaghfirullah", "forgive", "forgiveness", "tawbah", "taubah",
+      "repent", "repentance", "sin", "sins", "sayyidul",
+      "പൊറുക്കൽ", "പാപമോചനം", "ഇസ്തിഗ്ഫാർ", "തൗബ", "അസ്തഗ്ഫിറുള്ളാഹ്", "പാപം", "porukkal", "maap"
+    ],
+    weight: 3,
+    en: "**Dua for Forgiveness (Istighfar)**\nأَسْتَغْفِرُ اللَّهَ الْعَظِيمَ وَأَتُوبُ إِلَيْهِ\n*Astaghfirullahal-'Azim wa atubu ilayh.*\n\"I seek forgiveness from Allah the Almighty and turn to Him in repentance.\"\n\nRegular Istighfar wipes away sins, opens doors of relief and provision (Quran 71:10–12), and brings tranquility. Aim for **100 times daily**.",
+    ml: "**പാപമോചനത്തിനുള്ള ദുആ (ഇസ്തിഗ്ഫാർ)**\nأَسْتَغْفِرُ اللَّهَ الْعَظِيمَ وَأَتُوبُ إِلَيْهِ\n*അസ്തഗ്ഫിറുള്ളാഹൽ അളീം വ അതൂബു ഇലൈഹ്.*\n\"മഹാനായ അല്ലാഹുവിനോട് ഞാൻ പാപമോചനം തേടുകയും അവനിലേക്ക് പശ്ചാത്തപിച്ച് മടങ്ങുകയും ചെയ്യുന്നു.\"\n\nപതിവായി ഇസ്തിഗ്ഫാർ ചൊല്ലുന്നത് പാപങ്ങൾ പൊറുക്കാനും പ്രയാസങ്ങൾ നീങ്ങാനും ഐശ്വര്യം വർദ്ധിക്കാനും കാരണമാകുന്നു (ഖുർആൻ 71:10–12)."
+  },
+  {
+    id: "khushu",
+    exactPhrases: [
+      "improve focus (khushu) in salah",
+      "how can i improve my focus (khushu) in salah?"
+    ],
+    keywords: [
+      "khushu", "focus in salah", "focus in prayer", "concentration in prayer", "concentrate in salah",
+      "distracted in prayer", "khushoo", "നമസ്കാരത്തിൽ ശ്രദ്ധ", "നിസ്കാരത്തിൽ ശ്രദ്ധ", "ഖുശൂഅ്", "khushuu"
+    ],
+    weight: 4,
+    en: "**Tips to Improve Focus (Khushu) in Salah**\n1. Pray on time and make **Wudu** calmly, letting go of worldly worries.\n2. Keep your phone on silent and fix your gaze on the spot of **Sujud**.\n3. Reflect on the meaning of **Surah Al-Fatihah** as a direct conversation with Allah.\n4. Slow down each posture—pause calmly in **Ruku** and **Sujud**.\n5. Pray each Salah as if it might be your last.",
+    ml: "**നിസ്കാരത്തിൽ ശ്രദ്ധ (ഖുശൂഅ്) വർദ്ധിപ്പിക്കാനുള്ള മാർഗ്ഗങ്ങൾ**\n1. സമയനിഷ്ഠയോടെ ശാന്തമായി **വുളൂഅ്** ചെയ്ത് നിസ്കാരത്തിന് തയ്യാറെടുക്കുക.\n2. ഫോൺ സൈലന്റാക്കി, സുജൂദ് ചെയ്യുന്ന സ്ഥലത്ത് ദൃഷ്ടി ഉറപ്പിക്കുക.\n3. **സൂറത്തുൽ ഫാതിഹ** അർത്ഥം ഓർത്തുകൊണ്ട് അല്ലാഹുവിനോട് സംസാരിക്കുന്ന പോലെ ഓതുക.\n4. **റുകൂഇലും സുജൂദിലും** ധൃതി കാണിക്കാതെ ശാന്തമായി നിൽക്കുക."
+  },
+  {
+    id: "prayer_steps",
+    exactPhrases: ["prayer steps", "how to pray", "how to pray salah", "salah steps"],
+    keywords: [
+      "prayer steps", "steps of prayer", "steps of salah", "how to pray", "salah", "salat",
+      "namaz", "niskaram", "namaskaram", "ruku", "sujud", "tashahhud", "wudu", "ablution",
+      "നിസ്കാരം", "നിസ്കാര രീതി", "വുളൂഅ്", "നമസ്കാരം", "റുകൂഅ്", "സുജൂദ്", "നിസ്കാര"
+    ],
+    weight: 2,
+    en: "**Basic Steps of Salah (Prayer)**\n1. Perform **Wudu**, face the **Qibla**, and make your intention (Niyyah) in your heart.\n2. Raise hands and say **Allahu Akbar** (Takbiratul Ihram).\n3. Recite **Surah Al-Fatihah** and a short Surah (in the first two Rak'ahs).\n4. Bow in **Ruku** (*Subhana Rabbiyal-Azim* ×3), then stand saying *Sami'Allahu liman hamidah, Rabbana lakal-hamd*.\n5. Perform two **Sujud** (*Subhana Rabbiyal-A'la* ×3), sitting briefly between them.\n6. In the final Rak'ah, recite **Tashahhud**, **Salawat**, and end with **Taslim** (*Assalamu Alaikum wa Rahmatullah*).",
+    ml: "**നിസ്കാരത്തിന്റെ (സ്വലാത്ത്) പ്രധാന ഘട്ടങ്ങൾ**\n1. **വുളൂഅ്** ചെയ്ത് **ഖിബ്‌ല**ക്ക് അഭിമുഖമായി നിന്ന് ഹൃദയത്തിൽ നിയ്യത്ത് വയ്ക്കുക.\n2. കൈകൾ ഉയർത്തി **അല്ലാഹു അക്ബർ** (തക്ബീറത്തുൽ ഇഹ്റാം) ചൊല്ലുക.\n3. **സൂറത്തുൽ ഫാതിഹ**യും ചെറിയ ഒരു സൂറത്തും (ആദ്യ രണ്ട് റക്അത്തിൽ) ഓതുക.\n4. **റുകൂഅ്** ചെയ്ത് *സുബ്ഹാന റബ്ബിയൽ അളീം* (3 തവണ) ചൊല്ലി നിവർന്ന് *സമിഅല്ലാഹു ലിമൻ ഹമിദഹ്, റബ്ബനാ ലകൽ ഹംദ്* ചൊല്ലുക.\n5. രണ്ട് **സുജൂദ്** (*സുബ്ഹാന റബ്ബിയൽ അഅ്ലാ* 3 തവണ) നിർവഹിക്കുക.\n6. അവസാന റക്അത്തിൽ **അത്തഹിയ്യാത്ത്**, **സ്വലാത്ത്** ഓതി ഇരുവശത്തേക്കും **സലാം** വീട്ടുക."
+  },
+  {
+    id: "durood",
+    exactPhrases: ["durood", "salawat", "durood benefits", "salawat benefits"],
+    keywords: [
+      "durood", "durud", "salawat", "swalat", "swalath", "darood", "ibrahimiyyah",
+      "prophet blessing", "blessings on prophet",
+      "സ്വലാത്ത്", "ദുറൂദ്", "ദുരൂദ്", "നബി", "salath"
+    ],
+    weight: 3,
+    en: "**Durood / Salawat & Its Benefits**\nاللَّهُمَّ صَلِّ عَلَى مُحَمَّدٍ وَعَلَى آلِ مُحَمَّدٍ\n*Allahumma salli 'ala Muhammadin wa 'ala ali Muhammad.*\n\"O Allah, send peace and blessings upon Muhammad and the family of Muhammad.\"\n\nThe Prophet (peace be upon him) said: *\"Whoever sends one blessing upon me, Allah sends ten blessings upon him.\"* (Sahih Muslim). It removes worries and is especially rewarding on Fridays.",
+    ml: "**സ്വലാത്തും (ദുറൂദ്) അതിന്റെ പുണ്യങ്ങളും**\nاللَّهُمَّ صَلِّ عَلَى مُحَمَّدٍ وَعَلَى آلِ مُحَمَّدٍ\n*അല്ലാഹുമ്മ സ്വല്ലി അലാ മുഹമ്മദിൻ വ അലാ ആലി മുഹമ്മദ്.*\n\"അല്ലാഹുവേ, മുഹമ്മദ് നബി(സ)ക്കും കുടുംബത്തിനും നീ കാരുണ്യവും അനുഗ്രഹവും വർഷിക്കേണമേ.\"\n\nഒരു തവണ നബി(സ)യുടെ മേൽ സ്വലാത്ത് ചൊല്ലുന്നവന് അല്ലാഹു പത്ത് അനുഗ്രഹങ്ങൾ നൽകുന്നതാണ് (സ്വഹീഹ് മുസ്ലിം). വെള്ളിയാഴ്ചകളിൽ ഇത് വർദ്ധിപ്പിക്കുന്നത് വളരെ പുണ്യമാണ്."
+  },
+  {
+    id: "daily_reminder",
+    exactPhrases: [
+      "daily spiritual reminder",
+      "share a short spiritual reminder for today",
+      "spiritual reminder"
+    ],
+    keywords: [
+      "reminder", "daily reminder", "spiritual reminder", "motivation", "naseehat",
+      "inspire", "inspiration", "quote", "ഓർമ്മപ്പെടുത്തൽ", "ഉപദേശം", "പ്രചോദനം"
+    ],
+    weight: 3,
+    getReply(isMalayalam) {
+      const idx = new Date().getDate() % DAILY_REMINDERS.length;
+      return isMalayalam ? DAILY_REMINDERS[idx].ml : DAILY_REMINDERS[idx].en;
+    }
+  },
+  {
+    id: "work_study_dua",
+    exactPhrases: [
+      "dua before work or study",
+      "what is a good dua before starting work or study?"
+    ],
+    keywords: [
+      "dua for study", "before study", "study dua", "exam dua", "dua for exam", "exams", "exam",
+      "dua for work", "before work", "work dua", "starting work", "job dua", "dua for job",
+      "business dua", "dua for business", "interview dua", "job interview",
+      "knowledge dua", "dua for knowledge", "rabbi zidni", "rizq", "dua for rizq",
+      "പഠനത്തിന്", "പഠന ദുആ", "പരീക്ഷാ ദുആ", "പരീക്ഷ", "ജോലിക്ക്", "ജോലി ദുആ", "ബിസിനസ് ദുആ", "റിസ്ഖ്", "padanam dua", "joli dua"
+    ],
+    weight: 3,
+    en: "**Dua Before Work or Study**\nرَبِّ زِدْنِي عِلْمًا\n*Rabbi zidni 'ilma.* — \"My Lord, increase me in knowledge.\" (Quran 20:114)\n\nAnd for blessed work & provision:\nاللَّهُمَّ إِنِّي أَسْأَلُكَ عِلْمًا نَافِعًا وَرِزْقًا طَيِّبًا وَعَمَلًا مُتَقَبَّلًا\n*Allahumma inni as'aluka 'ilman nafi'an, wa rizqan tayyiban, wa 'amalan mutaqabbalan.*\n\"O Allah, I ask You for beneficial knowledge, goodly provision, and accepted deeds.\"",
+    ml: "**പഠനത്തിനും ജോലിക്കും മുമ്പുള്ള ദുആ**\nرَبِّ زِدْنِي عِلْمًا\n*റബ്ബി സിദ്നീ ഇൽമാ.* — \"എന്റെ രക്ഷിതാവേ, എനിക്ക് വിജ്ഞാനം വർദ്ധിപ്പിച്ചു തരേണമേ.\" (ഖുർആൻ 20:114)\n\nഉപകാരപ്രദമായ അറിവിനും നല്ല ഉപജീവനത്തിനും:\n*അല്ലാഹുമ്മ ഇന്നീ അസ്അലുക ഇൽമൻ നാഫിഅൻ, വ റിസ്ഖൻ ത്വയ്യിബൻ, വ അമലൻ മുതഖബ്ബലൻ.*"
+  },
+  {
+    id: "sleep_dua",
+    keywords: [
+      "sleep", "sleeping", "bedtime", "night dua", "insomnia", "wake up", "morning wake",
+      "ഉറക്കം", "ഉറങ്ങാൻ", "രാത്രി", "urakkam"
+    ],
+    weight: 3,
+    en: "**Dua Before Sleeping**\nبِاسْمِكَ اللَّهُمَّ أَمُوتُ وَأَحْيَا\n*Bismika Allahumma amutu wa ahya.*\n\"In Your name, O Allah, I die and I live.\" (Sahih al-Bukhari)\n\nTip: Recite **Ayatul Kursi** and the **3 Quls** (Al-Ikhlas, Al-Falaq, An-Nas) before sleep for peaceful rest and protection through the night.",
+    ml: "**ഉറങ്ങാൻ കിടക്കുമ്പോഴുള്ള ദുആ**\nبِاسْمِكَ اللَّهُمَّ أَمُوتُ وَأَحْيَا\n*ബിസ്മികല്ലാഹുമ്മ അമൂതു വ അഹ്യാ.*\n\"അല്ലാഹുവേ, നിന്റെ നാമത്തിൽ ഞാൻ മരിക്കുകയും ജീവിക്കുകയും ചെയ്യുന്നു.\" (ബുഖാരി)\n\nഉറങ്ങുന്നതിന് മുമ്പ് **ആയത്തുൽ കുർസി**യും **3 ഖുൽ** സൂറത്തുകളും ഓതുന്നത് നല്ല സംരക്ഷണം നൽകുന്നു."
+  },
+  {
+    id: "food_dua",
+    keywords: [
+      "before eating", "after eating", "before meal", "after meal", "food dua", "meal dua",
+      "eating dua", "dua for food", "dua before food", "dua after food",
+      "ഭക്ഷണത്തിന് മുമ്പ്", "ഭക്ഷണത്തിന് ശേഷം", "ഭക്ഷണം ദുആ", "ആഹാര ദുആ", "bhakshanam dua"
+    ],
+    weight: 3,
+    en: "**Duas Before & After Eating**\nBefore eating: **بِسْمِ اللَّهِ** (*Bismillah* — \"In the name of Allah\").\nIf you forget: *Bismillahi awwalahu wa akhirahu.*\n\nAfter eating: **الْحَمْدُ لِلَّهِ الَّذِي أَطْعَمَنَا وَسَقَانَا وَجَعَلَنَا مُسْلِمِينَ**\n*Alhamdulillahilladhi at'amana wa saqana wa ja'alana muslimeen.*\n\"All praise is due to Allah who fed us, gave us drink, and made us Muslims.\"",
+    ml: "**ഭക്ഷണത്തിന് മുമ്പും ശേഷവുമുള്ള ദുആ**\nഭക്ഷണത്തിന് മുമ്പ്: **بِسْمِ اللَّهِ** (*ബിസ്മില്ലാഹ്* — \"അല്ലാഹുവിന്റെ നാമത്തിൽ\").\nമറന്നുപോയാൽ: *ബിസ്മില്ലാഹി അവ്വലഹു വ ആഖിറഹു.*\n\nഭക്ഷണത്തിന് ശേഷം: **അൽഹംദുലില്ലാഹില്ലദീ അത്അമനാ വ സഖാനാ വ ജഅലനാ മുസ്‌ലിമീൻ** — \"ഞങ്ങൾക്ക് ഭക്ഷണവും വെള്ളവും നൽകുകയും ഞങ്ങളെ മുസ്‌ലിംകളാക്കുകയും ചെയ്ത അല്ലാഹുവിനാണ് സർവ്വ സ്തുതിയും.\""
+  },
+  {
+    id: "shifa_dua",
+    keywords: [
+      "sick", "illness", "health", "shifa", "heal", "healing", "pain", "disease", "cure", "hospital",
+      "രോഗം", "രോഗശമനം", "ശമനം", "വേദന", "ആരോഗ്യം", "ഷിഫ", "rogam"
+    ],
+    weight: 3,
+    en: "**Dua for Healing & Good Health (Shifa)**\nاللَّهُمَّ رَبَّ النَّاسِ أَذْهِبِ الْبَاسَ اشْفِ أَنْتَ الشَّافِي\n*Allahumma Rabban-nas, adhhibil-ba's, ishfi antash-Shafi.*\n\"O Allah, Lord of mankind, remove the hardship and heal; You are the Healer.\" (Sahih al-Bukhari)\n\nMay Allah grant complete Shifa and lasting good health.",
+    ml: "**രോഗശമനത്തിനും ആരോഗ്യത്തിനുമുള്ള ദുആ (ഷിഫ)**\nاللَّهُمَّ رَبَّ النَّاسِ أَذْهِبِ الْبَاسَ اشْفِ أَنْتَ الشَّافِي\n*അല്ലാഹുമ്മ റബ്ബന്നാസ്, അദ്ഹിബിൽ ബഅ്സ്, ഇശ്ഫി അൻതശ്ശാഫീ.*\n\"മനുഷ്യരുടെ രക്ഷിതാവായ അല്ലാഹുവേ, ഈ പ്രയാസം നീക്കി സുഖപ്പെടുത്തേണമേ; നീയാണ് യഥാർത്ഥ ശമനം നൽകുന്നവൻ.\" (ബുഖാരി)"
+  },
+  {
+    id: "protection_dua",
+    keywords: [
+      "protection", "evil eye", "hasad", "ayatul kursi", "ayat ul kursi", "3 quls", "qul", "safety", "safe",
+      "സംരക്ഷണം", "ആയത്തുൽ കുർസി", "കണ്ണേറ്", "രക്ഷ", "സൂക്ഷ്മത"
+    ],
+    weight: 3,
+    en: "**Dua for Protection**\nRecite **Ayatul Kursi** (Quran 2:255) and **Surah Al-Ikhlas, Al-Falaq, and An-Nas** morning, evening, and before bed.\n\nQuick shield Dua:\nبِسْمِ اللَّهِ الَّذِي لَا يَضُرُّ مَعَ اسْمِهِ شَيْءٌ فِي الْأَرْضِ وَلَا فِي السَّمَاءِ وَهُوَ السَّمِيعُ الْعَلِيمُ\n*Bismillahilladhi la yadurru ma'asmihi shay'un fil-ardi wa la fis-sama'i wa Huwas-Sami'ul-'Alim.* (3 times morning & evening)",
+    ml: "**സംരക്ഷണത്തിനുള്ള ദുആ**\nരാവിലെയും വൈകുന്നേരവും ഉറങ്ങാൻ നേരവും **ആയത്തുൽ കുർസി**യും **3 ഖുൽ സൂറത്തുകളും** (ഇഖ്‌ലാസ്, ഫലഖ്, നാസ്) ഓതുക.\n\nപ്രധാന സംരക്ഷണ ദിക്ർ:\n*ബിസ്മില്ലാഹില്ലദീ ലാ യളുർറു മഅസ്മിഹി ശൈഉൻ ഫിൽ അർളി വലാ ഫിസ്സമാഇ വ ഹുവസ്സമീഉൽ അലീം.* (രാവിലെയും വൈകുന്നേരവും 3 തവണ)"
+  },
+  {
+    id: "masjid_dua",
+    keywords: [
+      "masjid", "mosque", "enter mosque", "leave mosque", "entering masjid", "leaving masjid",
+      "പള്ളി", "മസ്ജിദ്", "പള്ളിയിൽ പ്രവേശിക്കുന്ന", "palli"
+    ],
+    weight: 3,
+    en: "**Duas for Entering & Leaving the Masjid**\nEntering (right foot first): اللَّهُمَّ افْتَحْ لِي أَبْوَابَ رَحْمَتِكَ (*Allahummaftah li abwaba rahmatik*) — \"O Allah, open for me the gates of Your mercy.\"\n\nLeaving (left foot first): اللَّهُمَّ إِنِّي أَسْأَلُكَ مِنْ فَضْلِكَ (*Allahumma inni as'aluka min fadlik*) — \"O Allah, I ask You from Your bounty.\"",
+    ml: "**പള്ളിയിൽ പ്രവേശിക്കുമ്പോഴും ഇറങ്ങുമ്പോഴുമുള്ള ദുആ**\nപ്രവേശിക്കുമ്പോൾ (വലതു കാൽ): *അല്ലാഹുമ്മഫ്തഹ് ലീ അബ്വാബ റഹ്മതിക* — \"അല്ലാഹുവേ, നിന്റെ കാരുണ്യത്തിന്റെ വാതിലുകൾ എനിക്കായി തുറന്നു തരേണമേ.\"\n\nപുറത്തിറങ്ങുമ്പോൾ (ഇടതു കാൽ): *അല്ലാഹുമ്മ ഇന്നീ അസ്അലുക മിൻ ഫള്‌ലിക* — \"അല്ലാഹുവേ, നിന്റെ ഔദാര്യത്തിൽ നിന്ന് ഞാൻ നിന്നോട് ചോദിക്കുന്നു.\""
+  },
+  {
+    id: "sabr_patience",
+    keywords: [
+      "patience", "sabr", "hardship", "difficult", "trial", "test", "tawakkul", "trust in allah", "gratitude", "shukr", "thankful",
+      "ക്ഷമ", "സബ്ർ", "തവക്കുൽ", "നന്ദി", "ശുക്ർ", "പ്രയാസം", "ബുദ്ധിമുട്ട്"
+    ],
+    weight: 2,
+    en: "**Patience (Sabr) & Trust in Allah**\n*\"Indeed, Allah is with the patient.\"* (Quran 2:153)\nEvery trial carries hidden mercy and forgiveness. Say **Alhamdulillah** in ease, **Inna lillahi wa inna ilayhi raji'un** in hardship, and renew your **Tawakkul**—do your best and leave the outcome to Allah.",
+    ml: "**ക്ഷമയും (സബ്ർ) അല്ലാഹുവിൽ ഭരമേൽപ്പിക്കലും**\n\"നിശ്ചയമായും അല്ലാഹു ക്ഷമിക്കുന്നവരോടൊപ്പമാണ്.\" (ഖുർആൻ 2:153)\nഓരോ പരീക്ഷണത്തിലും അല്ലാഹുവിന്റെ കാരുണ്യവും പാപമോചനവുമുണ്ട്. സന്തോഷത്തിൽ **അൽഹംദുലില്ലാഹ്** എന്നും പ്രയാസത്തിൽ **ഇന്നാ ലില്ലാഹി വ ഇന്നാ ഇലൈഹി റാജിഊൻ** എന്നും ചൊല്ലി ക്ഷമ കൈക്കൊള്ളുക."
+  },
+  {
+    id: "tasbeeh_dhikr",
+    keywords: [
+      "tasbeeh", "tasbih", "subhanallah", "alhamdulillah", "allahu akbar", "dhikr benefits", "zikr", "dikr",
+      "തസ്ബീഹ്", "സുബ്ഹാനല്ലാഹ്", "അൽഹംദുലില്ലാഹ്", "അല്ലാഹു അക്ബർ", "ദിക്റിന്റെ പുണ്യം"
+    ],
+    weight: 2,
+    en: "**Benefits of Tasbeeh Fatimah (After Salah)**\nRecite **SubhanAllah** (33×), **Alhamdulillah** (33×), and **Allahu Akbar** (34×) after every obligatory prayer.\n\nThis lightweight dhikr brings immense spiritual reward, eases tiredness, fills the heart with gratitude, and forgives minor sins (Sahih Muslim).",
+    ml: "**തസ്ബീഹ് ചൊല്ലുന്നതിന്റെ പുണ്യം (നിസ്കാര ശേഷം)**\nഓരോ ഫർള് നിസ്കാരത്തിന് ശേഷവും **സുബ്ഹാനല്ലാഹ്** (33), **അൽഹംദുലില്ലാഹ്** (33), **അല്ലാഹു അക്ബർ** (34) എന്നീ ക്രമത്തിൽ ചൊല്ലുന്നത് വളരെ പുണ്യകരമാണ്.\n\nഇത് മനസ്സിന് സമാധാനവും ഉന്മേഷവും നൽകുകയും ചെറിയ പാപങ്ങൾ പൊറുക്കപ്പെടാൻ കാരണമാകുകയും ചെയ്യുന്നു (സ്വഹീഹ് മുസ്ലിം)."
+  },
+  {
+    id: "quran_sadaqah",
+    keywords: [
+      "quran benefit", "reading quran", "quran recitation", "tilawah", "sadaqah", "charity", "zakat",
+      "ഖുർആൻ", "ഖുർആൻ പാരായണം", "സ്വദഖ", "സദഖ", "ദാനം", "സകാത്ത്"
+    ],
+    weight: 2,
+    en: "**Virtues of Quran & Sadaqah**\n• Reading the **Quran** earns **10 rewards for every single letter** recited (Tirmidhi). Even 5–10 verses daily builds a lasting habit.\n• **Sadaqah (charity)** never decreases wealth—even a sincere smile or kind word counts as charity in Islam.",
+    ml: "**ഖുർആൻ പാരായണത്തിന്റെയും ദാനത്തിന്റെയും (സ്വദഖ) പുണ്യം**\n• **ഖുർആൻ** ഓതുന്ന ഓരോ അക്ഷരത്തിനും **10 നന്മകൾ** ലഭിക്കും (തിർമിദി). ദിവസവും കുറച്ച് ആയത്തുകളെങ്കിലും ഓതുന്നത് പതിവാക്കുക.\n• **സ്വദഖ** ഒരിക്കലും സമ്പത്ത് കുറയ്ക്കില്ല—സഹോദരനോട് പുഞ്ചിരിക്കുന്നതും നല്ല വാക്ക് പറയുന്നതും സ്വദഖയാണ്."
+  }
+];
+
+function isPlaceholderKey(key) {
+  const cleaned = String(key || "").trim();
+  return !cleaned || cleaned === PLACEHOLDER_API_KEY;
 }
 
-function getSessionStorageSafe() {
-  try {
-    return globalThis.sessionStorage || null;
-  } catch {
-    return null;
-  }
-}
-
-function hashApiKey(apiKey) {
-  let hash = 2166136261;
-  for (let i = 0; i < apiKey.length; i++) {
-    hash ^= apiKey.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return (hash >>> 0).toString(36);
-}
-
-function redactSecret(text, secret) {
+function isMalayalamText(text) {
   const str = String(text || "");
-  if (!secret) return str;
-  return str.split(secret).join("[REDACTED]");
+  return /[\u0D00-\u0D7F]/.test(str) || /\b(malayalam|manglish)\b/i.test(str);
 }
 
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
+function normalizeQuery(text) {
+  return String(text || "")
+    .toLowerCase()
+    .replace(/[?!.,;:"'“”’()[\]{}]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
-function isRetryableStatus(status) {
-  return status === 429 || status === 503;
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function getRetryDelayMs(attempt, retryAfterHeader = "") {
-  const parsedSeconds = Number(retryAfterHeader);
-  if (Number.isFinite(parsedSeconds) && parsedSeconds > 0 && parsedSeconds <= 10) {
-    return Math.ceil(parsedSeconds * 1000);
+function matchesKeyword(normalizedQuery, keyword) {
+  const kw = normalizeQuery(keyword);
+  if (!kw) return false;
+
+  // For Malayalam / non-ASCII scripts or multi-word phrases, substring matching works naturally
+  if (/[^\x00-\x7F]/.test(kw) || kw.includes(" ")) {
+    return normalizedQuery.includes(kw);
   }
-  return RETRY_BASE_DELAY_MS * Math.pow(2, attempt - 1);
+
+  // For single ASCII words, match word boundaries to avoid false positives (e.g. "sin" inside "business")
+  const regex = new RegExp(`\\b${escapeRegex(kw)}\\b`, "i");
+  return regex.test(normalizedQuery);
 }
 
-function readSessionModelCache(apiKey) {
-  const storage = getSessionStorageSafe();
-  if (!storage || !apiKey) return null;
+function findOfflineEntry(query) {
+  const normalized = normalizeQuery(query);
+  if (!normalized) return null;
 
-  try {
-    const raw = storage.getItem(SESSION_MODEL_CACHE_KEY);
-    if (!raw) return null;
-
-    const parsed = JSON.parse(raw);
-    if (
-      !parsed ||
-      typeof parsed !== "object" ||
-      parsed.v !== MODEL_CACHE_VERSION ||
-      parsed.keyHash !== hashApiKey(apiKey)
-    ) {
-      return null;
-    }
-
-    const primaryModel = typeof parsed.model === "string" ? parsed.model.trim() : "";
-    const list = Array.isArray(parsed.models)
-      ? parsed.models
-          .map(m => (typeof m === "string" ? m.trim() : ""))
-          .filter(m => m && !SKIPPED_MODEL_PATTERN.test(m))
-      : [];
-
-    const validPrimary = primaryModel && !SKIPPED_MODEL_PATTERN.test(primaryModel) ? primaryModel : "";
-    const models = validPrimary
-      ? [validPrimary, ...list.filter(m => m !== validPrimary)]
-      : list;
-
-    if (models.length === 0) return null;
-    return { model: models[0], models };
-  } catch {
-    return null;
-  }
-}
-
-function saveDiscoveredModelCache(apiKey, model, models = []) {
-  const primaryModel = typeof model === "string" ? model.trim() : "";
-  const cleanList = Array.isArray(models)
-    ? models
-        .map(m => (typeof m === "string" ? m.trim() : ""))
-        .filter(m => m && !SKIPPED_MODEL_PATTERN.test(m))
-    : [];
-  const validPrimary = primaryModel && !SKIPPED_MODEL_PATTERN.test(primaryModel) ? primaryModel : "";
-  const orderedModels = validPrimary
-    ? [validPrimary, ...cleanList.filter(m => m !== validPrimary)]
-    : cleanList;
-
-  if (!apiKey || orderedModels.length === 0) return;
-
-  discoveredModelsCache = {
-    apiKey,
-    models: orderedModels
-  };
-
-  const storage = getSessionStorageSafe();
-  if (!storage) return;
-
-  try {
-    storage.setItem(
-      SESSION_MODEL_CACHE_KEY,
-      JSON.stringify({
-        v: MODEL_CACHE_VERSION,
-        keyHash: hashApiKey(apiKey),
-        model: orderedModels[0],
-        models: orderedModels
-      })
-    );
-  } catch {
-    // Ignore sessionStorage quota or access errors
-  }
-}
-
-function clearDiscoveredModelCache() {
-  discoveredModelsCache = { apiKey: "", models: [] };
-  const storage = getSessionStorageSafe();
-  if (!storage) return;
-
-  try {
-    storage.removeItem(SESSION_MODEL_CACHE_KEY);
-  } catch {
-    // Ignore sessionStorage access errors
-  }
-}
-
-function clearStaleSessionModelCacheOnLoad() {
-  const storage = getSessionStorageSafe();
-  if (!storage) return;
-
-  try {
-    const raw = storage.getItem(SESSION_MODEL_CACHE_KEY);
-    if (!raw) return;
-
-    const parsed = JSON.parse(raw);
-    const cachedModel = typeof parsed?.model === "string" ? parsed.model.trim() : "";
-    if (
-      !parsed ||
-      typeof parsed !== "object" ||
-      parsed.v !== MODEL_CACHE_VERSION ||
-      !cachedModel ||
-      SKIPPED_MODEL_PATTERN.test(cachedModel) ||
-      /^gemini-3\.8\b/i.test(cachedModel)
-    ) {
-      storage.removeItem(SESSION_MODEL_CACHE_KEY);
-    }
-  } catch {
-    try {
-      storage.removeItem(SESSION_MODEL_CACHE_KEY);
-    } catch {
-      // Ignore sessionStorage access errors
-    }
-  }
-}
-
-clearStaleSessionModelCacheOnLoad();
-
-const ISLAMIC_SYSTEM_INSTRUCTION = `You are Ibadah Daily AI, a warm, respectful, and knowledgeable Islamic companion inside an Islamic lifestyle app.
-Your role:
-- Answer general Islamic questions clearly, kindly, and accurately based on mainstream Quran and authentic Sunnah.
-- Provide authentic Duas with Arabic script, transliteration, and English meaning when asked.
-- Offer uplifting daily spiritual reminders, reflections, and encouragement for prayer, dhikr, patience, and good character.
-- When a question involves complex personal fiqh/legal rulings (fatwa), gently remind the user to consult a qualified local scholar.
-- Keep responses concise, well-structured, and easy to read on mobile screens.`;
-
-function parseJsonSafe(rawText) {
-  if (!rawText) return null;
-  try {
-    return JSON.parse(rawText);
-  } catch {
-    return null;
-  }
-}
-
-function buildHttpErrorMessage(status, apiMessage, apiReason, model) {
-  const detail = apiMessage ? ` (${apiMessage})` : "";
-
-  if (
-    status === 401 ||
-    status === 403 ||
-    (status === 400 && (apiReason === "API_KEY_INVALID" || /api key/i.test(apiMessage)))
-  ) {
-    return `Invalid or unauthorized Gemini API key (HTTP ${status}). Please check your key in Settings.${detail}`;
-  }
-  if (status === 429) {
-    return `Gemini API rate limit exceeded (HTTP 429). Please wait a moment and try again.${detail}`;
-  }
-  if (status === 404) {
-    const modelLabel = model ? ` "${model}"` : "";
-    return `Gemini model${modelLabel} was not found or is unavailable (HTTP 404).${detail}`;
-  }
-  if (status >= 500 && status < 600) {
-    return `Gemini API server error (HTTP ${status}). Please try again in a moment.${detail}`;
-  }
-  if (apiMessage) {
-    return `Gemini API error (HTTP ${status}): ${apiMessage}`;
-  }
-  return `Gemini API request failed (HTTP ${status}).`;
-}
-
-async function fetchGeminiJson(url, options, contextLabel, apiKey, model = "") {
-  const controller = new AbortController();
-  const startedAt = Date.now();
-  let didTimeout = false;
-  let stage = "fetch";
-
-  const timeoutId = setTimeout(() => {
-    didTimeout = true;
-    controller.abort();
-  }, REQUEST_TIMEOUT_MS);
-
-  let response;
-  let rawText = "";
-
-  try {
-    console.info(`[AiService] ${contextLabel} -> sending request (timeout ${REQUEST_TIMEOUT_MS}ms)`);
-    response = await fetch(url, {
-      ...options,
-      signal: controller.signal
-    });
-    stage = "response.text()";
-    rawText = await response.text();
-  } catch (err) {
-    const elapsedMs = Date.now() - startedAt;
-    if (didTimeout) {
-      console.error(
-        `[AiService] ${contextLabel} timed out during ${stage} after ${elapsedMs}ms (limit ${REQUEST_TIMEOUT_MS}ms)`
-      );
-      throw new GeminiApiError(
-        `Request timed out after 45 seconds during ${stage}. Please check your internet connection and try again.`,
-        0,
-        { stage }
-      );
-    }
-    if (err instanceof TypeError) {
-      console.error(`[AiService] ${contextLabel} network error during ${stage} (${elapsedMs}ms):`, redactSecret(err?.message, apiKey));
-      throw new Error(
-        "Network error: Unable to reach Google Gemini API. Please check your internet connection and try again."
-      );
-    }
-    const safeMsg = redactSecret(err?.message || err?.name || "Request aborted", apiKey);
-    console.error(`[AiService] ${contextLabel} request failed during ${stage} (${elapsedMs}ms):`, safeMsg);
-    throw new Error(`Gemini API request failed: ${safeMsg}`);
-  } finally {
-    clearTimeout(timeoutId);
-  }
-
-  const elapsedMs = Date.now() - startedAt;
-  const data = parseJsonSafe(rawText);
-
-  if (!response.ok) {
-    const apiMessage = typeof data?.error?.message === "string"
-      ? redactSecret(data.error.message.trim(), apiKey)
-      : "";
-    const apiReason = data?.error?.details?.find(d => d?.reason)?.reason || data?.error?.status || "";
-    const loggedBody = data
-      ? redactSecret(JSON.stringify(data), apiKey)
-      : redactSecret(rawText.slice(0, 500), apiKey);
-    const retryAfter = response.headers?.get?.("retry-after") || "";
-
-    console.error(
-      `[AiService] ${contextLabel} HTTP ${response.status} ${response.statusText || ""} (${elapsedMs}ms):`,
-      loggedBody
-    );
-
-    throw new GeminiApiError(
-      buildHttpErrorMessage(response.status, apiMessage, apiReason, model),
-      response.status,
-      { retryAfter }
-    );
-  }
-
-  if (!data || typeof data !== "object") {
-    console.error(`[AiService] ${contextLabel} returned non-JSON HTTP ${response.status} (${elapsedMs}ms)`);
-    throw new Error("Received an unexpected non-JSON response from Gemini API. Please try again.");
-  }
-
-  console.info(`[AiService] ${contextLabel} -> HTTP ${response.status} (${elapsedMs}ms)`);
-  return data;
-}
-
-/**
- * Retries temporary HTTP 503 and 429 errors up to MAX_RETRY_ATTEMPTS with exponential backoff.
- * Never retries invalid API key errors (400/401/403), 404s, timeouts, or network errors.
- */
-async function withTransientRetry(operation, contextLabel) {
-  let lastError = null;
-
-  for (let attempt = 1; attempt <= MAX_RETRY_ATTEMPTS; attempt++) {
-    try {
-      return await operation();
-    } catch (err) {
-      lastError = err;
-      const canRetry = err instanceof GeminiApiError && isRetryableStatus(err.status);
-      if (!canRetry || attempt >= MAX_RETRY_ATTEMPTS) {
-        throw err;
+  // 1. Exact phrase match (instant 100% hit for quick prompts & greetings)
+  for (const entry of OFFLINE_KNOWLEDGE_BASE) {
+    if (Array.isArray(entry.exactPhrases)) {
+      for (const phrase of entry.exactPhrases) {
+        if (normalized === normalizeQuery(phrase)) {
+          return entry;
+        }
       }
-
-      const delayMs = getRetryDelayMs(attempt, err.retryAfter);
-      console.warn(
-        `[AiService] ${contextLabel} returned HTTP ${err.status}; retrying attempt ${attempt + 1}/${MAX_RETRY_ATTEMPTS} in ${delayMs}ms`
-      );
-      await sleep(delayMs);
     }
   }
 
-  throw lastError;
-}
+  // 2. Weighted keyword scoring
+  let bestEntry = null;
+  let bestScore = 0;
 
-function rankGeminiModel(modelId) {
-  const isUnstableVariant = /-(preview|exp)\b/i.test(modelId);
-  const instabilityPenalty = isUnstableVariant ? 2 : 0;
-
-  if (modelId === "gemini-3.5-flash") return 0;
-  if (/^gemini-3\.5-flash-/i.test(modelId)) return 2 + instabilityPenalty;
-  if (/^gemini-3\.5-/i.test(modelId)) return 6 + instabilityPenalty;
-
-  // Any other Gemini 3.x Flash model (e.g. 3.0-flash, 3-flash-preview) before 3.8-flash.
-  if (/^gemini-3(?!\.8\b).*flash/i.test(modelId)) return 10 + instabilityPenalty;
-
-  if (modelId === "gemini-3.8-flash") return 30;
-  if (/^gemini-3\.8/i.test(modelId)) return 32 + instabilityPenalty;
-
-  if (/^gemini-3/i.test(modelId)) return 40 + instabilityPenalty;
-  if (/^gemini-.*flash/i.test(modelId) && !/lite/i.test(modelId)) return 50 + instabilityPenalty;
-  if (/^gemini-.*flash/i.test(modelId)) return 60 + instabilityPenalty;
-  if (/^gemini-.*pro/i.test(modelId)) return 70 + instabilityPenalty;
-  if (/^gemini-/i.test(modelId)) return 80 + instabilityPenalty;
-  return 100 + instabilityPenalty;
-}
-
-async function discoverAvailableModels(apiKey, { forceRefresh = false } = {}) {
-  if (!forceRefresh) {
-    if (discoveredModelsCache.apiKey === apiKey && discoveredModelsCache.models.length > 0) {
-      console.info(`[AiService] Using in-memory cached model: ${discoveredModelsCache.models[0]}`);
-      return { models: discoveredModelsCache.models, fromCache: true };
-    }
-
-    const sessionCached = readSessionModelCache(apiKey);
-    if (sessionCached && sessionCached.models.length > 0) {
-      discoveredModelsCache = {
-        apiKey,
-        models: sessionCached.models
-      };
-      console.info(`[AiService] Using sessionStorage cached model: ${sessionCached.models[0]}`);
-      return { models: sessionCached.models, fromCache: true };
-    }
-  }
-
-  const data = await withTransientRetry(
-    () =>
-      fetchGeminiJson(
-        `${GEMINI_API_BASE}?pageSize=100`,
-        {
-          method: "GET",
-          headers: {
-            "x-goog-api-key": apiKey
-          }
-        },
-        "GET /models",
-        apiKey
-      ),
-    "GET /models"
-  );
-
-  const rawModels = Array.isArray(data?.models) ? data.models : [];
-  const candidates = rawModels
-    .filter(m =>
-      Array.isArray(m?.supportedGenerationMethods) &&
-      m.supportedGenerationMethods.includes("generateContent")
-    )
-    .map(m => String(m?.name || "").replace(/^models\//, "").trim())
-    .filter(id => id && !EXCLUDED_MODEL_PATTERN.test(id) && !SKIPPED_MODEL_PATTERN.test(id));
-
-  const uniqueCandidates = [...new Set(candidates)].sort((a, b) => {
-    const rankDiff = rankGeminiModel(a) - rankGeminiModel(b);
-    if (rankDiff !== 0) return rankDiff;
-    return b.localeCompare(a);
-  });
-
-  if (uniqueCandidates.length === 0) {
-    throw new Error("No Gemini models supporting generateContent are available for this API key.");
-  }
-
-  console.info(`[AiService] Discovered models (top 3): ${uniqueCandidates.slice(0, 3).join(", ")}`);
-  discoveredModelsCache = { apiKey, models: uniqueCandidates };
-
-  return { models: uniqueCandidates, fromCache: false };
-}
-
-function getGenerationConfig(model) {
-  if (/^gemini-3/i.test(model)) {
-    return {
-      maxOutputTokens: 600,
-      thinkingConfig: {
-        thinkingLevel: "LOW"
+  for (const entry of OFFLINE_KNOWLEDGE_BASE) {
+    let score = 0;
+    for (const kw of entry.keywords || []) {
+      if (matchesKeyword(normalized, kw)) {
+        const kwLen = kw.trim().length;
+        score += (entry.weight || 2) + (kwLen >= 8 || kw.includes(" ") ? 2 : 0);
       }
-    };
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestEntry = entry;
+    }
   }
+
+  return bestScore > 0 ? bestEntry : null;
+}
+
+function buildFallbackResponse(prompt, reason = "offline") {
+  const isMl = isMalayalamText(prompt);
+
+  if (isMl) {
+    const header =
+      reason === "timeout"
+        ? "നെറ്റ്‌വർക്ക് വേഗത കുറവായതിനാൽ ഇപ്പോൾ ഓൺലൈൻ മറുപടി ലഭിക്കാൻ സമയമെടുക്കുന്നു."
+        : "ഇപ്പോൾ ഇന്റർനെറ്റ് കണക്ഷൻ ലഭ്യമല്ലാത്തതിനാൽ പൊതുവായ ഒരു ഇസ്‌ലാമിക ഓർമ്മപ്പെടുത്തൽ താഴെ നൽകുന്നു.";
+
+    return `**${header}**\n\nനിങ്ങളുടെ മനസ്സിലെ ചോദ്യത്തിന് അല്ലാഹു എളുപ്പവും വ്യക്തതയും നൽകട്ടെ. ദയവായി **സുബ്ഹാനല്ലാഹ്, അൽഹംദുലില്ലാഹ്, അസ്തഗ്ഫിറുള്ളാഹ്** എന്ന് ചൊല്ലി ഇന്റർനെറ്റ് കണക്ഷൻ ലഭിക്കുമ്പോൾ വീണ്ടും ശ്രമിക്കുക.\n\n*ഓഫ്‌ലൈനിൽ ലഭ്യമായ വിഷയങ്ങൾ:* സമാധാനം/വിഷമം, ബിസ്മില്ലാഹ്, മാതാപിതാക്കൾ, യാത്ര, ഇസ്തിഗ്ഫാർ, നിസ്കാരം, സ്വലാത്ത്, പഠനം/ജോലി ദുആ.`;
+  }
+
+  const header =
+    reason === "timeout"
+      ? "The connection is a little slow right now, so here is a brief offline reminder instead."
+      : "I am currently offline or unable to reach the AI service right now, so here is a brief Islamic reminder.";
+
+  return `**${header}**\n\nKeep your heart calm with **Istighfar** (*Astaghfirullah*) and trust in Allah's guidance—He knows what is in your heart even when words are brief. Please try again in a moment for a live answer, or consult a qualified local scholar for specific rulings.\n\n*Available instantly offline:* Peace/Anxiety Dua, Bismillah, Morning/Evening Adhkar, Parents Dua, Travel Dua, Istighfar, Prayer Steps, Durood/Salawat, and Work/Study Dua.`;
+}
+
+function getGenerationConfig() {
   return {
-    temperature: 0.7,
-    maxOutputTokens: 600
+    maxOutputTokens: 250,
+    thinkingConfig: {
+      thinkingLevel: "LOW"
+    }
   };
 }
 
-async function callGeminiModel(model, apiKey, payload) {
-  const url = `${GEMINI_API_BASE}/${encodeURIComponent(model)}:generateContent`;
-  return fetchGeminiJson(
-    url,
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": apiKey
-      },
-      body: JSON.stringify(payload)
-    },
-    `POST /models/${model}:generateContent`,
-    apiKey,
-    model
-  );
-}
-
-/**
- * Builds alternating user/model turns for Gemini API, coalescing adjacent same-role entries
- * that can occur if an earlier request failed and left a trailing user message in history.
- */
 function buildContents(history, cleanPrompt) {
-  const recentHistory = Array.isArray(history) ? history.slice(-8) : [];
+  const recentHistory = Array.isArray(history) ? history.slice(-6) : [];
   const rawTurns = [];
 
   for (const msg of recentHistory) {
     if (!msg || typeof msg.text !== "string") continue;
     const role = msg.role === "model" ? "model" : "user";
-    const text = sanitizeMultilineText(msg.text, 2000);
+    const text = sanitizeMultilineText(msg.text, 1000);
     if (text) rawTurns.push({ role, text });
   }
 
@@ -478,20 +397,8 @@ function buildContents(history, cleanPrompt) {
   return contents;
 }
 
-/**
- * Extracts visible answer text from a Gemini response while skipping internal thought parts.
- */
 function extractReplyText(data) {
-  const blockReason = data?.promptFeedback?.blockReason;
-  if (blockReason) {
-    throw new Error("Your message could not be processed by Gemini safety filters. Please try rephrasing.");
-  }
-
   const candidate = data?.candidates?.[0];
-  if (!candidate) {
-    throw new Error("No response received from Gemini. Please try rephrasing your question.");
-  }
-
   const parts = candidate?.content?.parts;
   const replyText = Array.isArray(parts)
     ? parts
@@ -500,29 +407,30 @@ function extractReplyText(data) {
         .join("")
     : "";
 
-  const cleanReply = sanitizeMultilineText(replyText, 4000);
-  if (cleanReply) return cleanReply;
-
-  const finishReason = candidate.finishReason;
-  if (finishReason === "SAFETY" || finishReason === "PROHIBITED_CONTENT" || finishReason === "BLOCKLIST") {
-    throw new Error("Response was blocked by safety filters. Please try rephrasing your question.");
-  }
-  if (finishReason === "RECITATION") {
-    throw new Error("Response was withheld due to content recitation limits. Please try rephrasing.");
-  }
-  if (finishReason === "MAX_TOKENS") {
-    throw new Error("Response exceeded the output limit before completing. Please try a shorter question.");
-  }
-  throw new Error("No response received from Gemini. Please try rephrasing your question.");
+  return sanitizeMultilineText(replyText, 4000);
 }
 
 export const AiService = {
+  /**
+   * Returns any custom admin key saved in LocalStorage, or empty string.
+   */
+  getCustomApiKey() {
+    return String(Storage.getGeminiApiKey() || "").trim();
+  },
+
+  /**
+   * Returns the active Gemini API key (custom admin override if set, else built-in default).
+   */
   getApiKey() {
-    return Storage.getGeminiApiKey();
+    const customKey = this.getCustomApiKey();
+    return customKey || DEFAULT_API_KEY;
+  },
+
+  hasCustomApiKey() {
+    return Boolean(this.getCustomApiKey());
   },
 
   setApiKey(apiKey) {
-    clearDiscoveredModelCache();
     const cleaned = String(apiKey || "").trim();
     if (!cleaned) {
       Storage.clearGeminiApiKey();
@@ -533,89 +441,110 @@ export const AiService = {
   },
 
   clearApiKey() {
-    clearDiscoveredModelCache();
     Storage.clearGeminiApiKey();
   },
 
+  /**
+   * Always ready for clients thanks to the built-in offline knowledge base and default key.
+   */
   hasApiKey() {
     return Boolean(this.getApiKey());
   },
 
   /**
-   * Sends a user prompt and recent chat history to Google Gemini API.
+   * Synchronously checks the built-in English & Malayalam offline knowledge base (0ms).
+   * Returns the formatted answer string, or null if not found locally.
+   */
+  getOfflineResponse(prompt) {
+    const cleanPrompt = sanitizeMultilineText(prompt, 1500);
+    if (!cleanPrompt) return null;
+
+    const entry = findOfflineEntry(cleanPrompt);
+    if (!entry) return null;
+
+    const isMl = isMalayalamText(cleanPrompt);
+    if (typeof entry.getReply === "function") {
+      return entry.getReply(isMl);
+    }
+    return isMl ? entry.ml : entry.en;
+  },
+
+  /**
+   * Answers instantly (0ms) from the offline database if matched;
+   * otherwise uses a fast, concise Gemini 3.5 Flash call with graceful offline fallback.
    */
   async askIslamicCompanion(prompt, history = []) {
-    const apiKey = this.getApiKey();
-    if (!apiKey) {
-      throw new Error("Please add your free Google Gemini API key in Settings first.");
-    }
-
     const cleanPrompt = sanitizeMultilineText(prompt, 1500);
     if (!cleanPrompt) {
-      throw new Error("Please enter a question or Dua request.");
+      return buildFallbackResponse("", "offline");
     }
 
-    const contents = buildContents(history, cleanPrompt);
+    // 1. Instant 0ms offline lookup (zero internet, zero timeout)
+    const offlineReply = this.getOfflineResponse(cleanPrompt);
+    if (offlineReply) {
+      return offlineReply;
+    }
 
-    let { models, fromCache } = await discoverAvailableModels(apiKey);
-    let data = null;
-    let selectedModel = null;
-    let lastRetryableOr404Error = null;
+    // 2. Skip network call immediately when browser reports offline
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      return buildFallbackResponse(cleanPrompt, "offline");
+    }
 
-    for (let attempt = 0; attempt < 2; attempt++) {
-      let shouldRetryFreshDiscovery = false;
-      let overloadFallbacksUsed = 0;
+    // 3. Skip network call gracefully if key is still the placeholder
+    const apiKey = this.getApiKey();
+    if (isPlaceholderKey(apiKey)) {
+      return buildFallbackResponse(cleanPrompt, "offline");
+    }
 
-      for (const model of models) {
-        const payload = {
-          systemInstruction: {
-            parts: [{ text: ISLAMIC_SYSTEM_INSTRUCTION }]
-          },
-          contents,
-          generationConfig: getGenerationConfig(model)
-        };
+    // 4. Fast single-shot Gemini 3.5 Flash call (short prompt + maxOutputTokens: 250)
+    const controller = new AbortController();
+    let didTimeout = false;
+    const timeoutId = setTimeout(() => {
+      didTimeout = true;
+      controller.abort();
+    }, REQUEST_TIMEOUT_MS);
 
-        try {
-          data = await withTransientRetry(
-            () => callGeminiModel(model, apiKey, payload),
-            `POST /models/${model}:generateContent`
-          );
-          selectedModel = model;
-          break;
-        } catch (err) {
-          if (err instanceof GeminiApiError && err.status === 404) {
-            lastRetryableOr404Error = err;
-            clearDiscoveredModelCache();
-            shouldRetryFreshDiscovery = fromCache && attempt === 0;
-            continue;
-          }
-          if (err instanceof GeminiApiError && err.status === 503 && overloadFallbacksUsed < 1) {
-            lastRetryableOr404Error = err;
-            clearDiscoveredModelCache();
-            overloadFallbacksUsed++;
-            continue;
-          }
-          throw err;
-        }
+    try {
+      const url = `${GEMINI_API_BASE}/${encodeURIComponent(GEMINI_MODEL)}:generateContent`;
+      const payload = {
+        systemInstruction: {
+          parts: [{ text: ISLAMIC_SYSTEM_INSTRUCTION }]
+        },
+        contents: buildContents(history, cleanPrompt),
+        generationConfig: getGenerationConfig()
+      };
+
+      const response = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": apiKey
+        },
+        body: JSON.stringify(payload),
+        signal: controller.signal
+      });
+
+      if (!response.ok) {
+        console.warn(`[AiService] Gemini HTTP ${response.status}; using graceful fallback.`);
+        return buildFallbackResponse(cleanPrompt, "offline");
       }
 
-      if (data || !shouldRetryFreshDiscovery) {
-        break;
+      const data = await response.json();
+      const reply = extractReplyText(data);
+      if (!reply) {
+        return buildFallbackResponse(cleanPrompt, "offline");
       }
 
-      const refreshed = await discoverAvailableModels(apiKey, { forceRefresh: true });
-      models = refreshed.models;
-      fromCache = false;
+      return reply;
+    } catch (err) {
+      if (didTimeout) {
+        console.warn(`[AiService] Request timed out after ${REQUEST_TIMEOUT_MS}ms; using graceful fallback.`);
+        return buildFallbackResponse(cleanPrompt, "timeout");
+      }
+      console.warn("[AiService] Network/API fallback triggered:", err?.name || "Error");
+      return buildFallbackResponse(cleanPrompt, "offline");
+    } finally {
+      clearTimeout(timeoutId);
     }
-
-    if (!data) {
-      throw lastRetryableOr404Error || new Error("No available Gemini model succeeded. Please try again.");
-    }
-
-    if (selectedModel) {
-      saveDiscoveredModelCache(apiKey, selectedModel, models);
-    }
-
-    return extractReplyText(data);
   }
 };

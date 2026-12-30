@@ -3,20 +3,24 @@ import { AiService } from "../services/aiService.js";
 import { Storage } from "../services/storage.js";
 import { escapeHtml, sanitizeMultilineText } from "../utils/sanitize.js";
 
+// Every quick prompt maps directly to a 0ms built-in offline answer (English & Malayalam)
 const QUICK_PROMPTS = [
-  "Give me an authentic Dua for peace of heart",
-  "Share a short spiritual reminder for today",
-  "How can I improve my focus (Khushu) in Salah?",
-  "What is a good Dua before starting work or study?"
+  "Dua for peace of heart",
+  "Daily spiritual reminder",
+  "Improve focus (Khushu) in Salah",
+  "Dua before work or study",
+  "Dua for parents",
+  "മനസ്സമാധാനത്തിനുള്ള ദുആ"
 ];
 
 /**
- * Escapes HTML first, then applies minimal safe formatting for bold (**text**) and line breaks.
+ * Escapes HTML first, then applies minimal safe formatting for bold (**text**), italic (*text*), and line breaks.
  */
 function formatSafeAiText(rawText) {
   const escaped = escapeHtml(sanitizeMultilineText(rawText, 4000));
   return escaped
     .replace(/\*\*(.+?)\*\*/g, '<strong class="font-bold">$1</strong>')
+    .replace(/(^|[^*])\*([^*\n]+?)\*(?!\*)/g, '$1<em class="italic">$2</em>')
     .replace(/\n/g, "<br>");
 }
 
@@ -35,9 +39,8 @@ export class AiCompanion {
   init() {
     this.root = document.getElementById("ai-companion-root");
     if (!this.root) return;
-    if (!AiService.hasApiKey()) {
-      this.isSettingsOpen = true;
-    }
+    // Always keep API key settings hidden by default for clients
+    this.isSettingsOpen = false;
     this.render();
   }
 
@@ -51,7 +54,7 @@ export class AiCompanion {
           <div>
             <h4 class="text-sm font-bold text-slate-800 dark:text-slate-100">As-Salamu Alaykum!</h4>
             <p class="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-xs mx-auto leading-relaxed">
-              Ask Islamic questions, search for authentic Duas, or request a daily spiritual reminder.
+              Ask Islamic questions, Duas, or Dhikr benefits in English or Malayalam—works instantly even offline.
             </p>
           </div>
           <div class="flex flex-wrap justify-center gap-2 pt-1">
@@ -110,8 +113,8 @@ export class AiCompanion {
   render() {
     if (!this.root) return;
 
-    const currentKey = AiService.getApiKey();
-    const hasKey = Boolean(currentKey);
+    const customKey = AiService.getCustomApiKey();
+    const hasCustomKey = Boolean(customKey);
 
     this.root.innerHTML = `
       <!-- Floating Ask AI Button -->
@@ -141,9 +144,7 @@ export class AiCompanion {
               </div>
               <div class="min-w-0">
                 <h3 class="text-sm font-extrabold truncate">Ibadah Daily AI</h3>
-                <p class="text-[10px] text-emerald-200 truncate">
-                  ${hasKey ? "Gemini Connected • Islamic Companion" : "Add your Gemini API Key to begin"}
-                </p>
+                <p class="text-[10px] text-emerald-200 truncate">Islamic AI Ready</p>
               </div>
             </div>
 
@@ -151,11 +152,11 @@ export class AiCompanion {
               <button
                 id="ai-toggle-settings-btn"
                 type="button"
-                title="Gemini API Key Settings"
-                aria-label="Gemini API Key Settings"
-                class="p-2 rounded-xl ${this.isSettingsOpen ? "bg-white/20 text-amber-300" : "hover:bg-white/10 text-emerald-100"} transition"
+                title="Optional Admin API Key"
+                aria-label="Optional Admin API Key"
+                class="p-1.5 rounded-xl ${this.isSettingsOpen ? "bg-white/20 text-amber-300" : "hover:bg-white/10 text-emerald-200/70 hover:text-white"} transition"
               >
-                <i data-lucide="key-round" class="w-4 h-4"></i>
+                <i data-lucide="key-round" class="w-3.5 h-3.5"></i>
               </button>
               <button
                 id="ai-clear-chat-btn"
@@ -177,17 +178,17 @@ export class AiCompanion {
             </div>
           </div>
 
-          <!-- API Key Settings Panel -->
-          <div id="ai-key-settings-panel" class="${this.isSettingsOpen ? "" : "hidden"} px-4 py-3 bg-amber-50/90 dark:bg-slate-800/95 border-b border-amber-200/80 dark:border-slate-700 space-y-2.5 shrink-0">
+          <!-- Optional Hidden Admin API Key Panel (closed by default) -->
+          <div id="ai-key-settings-panel" class="${this.isSettingsOpen ? "" : "hidden"} px-4 py-3 bg-slate-50 dark:bg-slate-800/95 border-b border-slate-200 dark:border-slate-700 space-y-2 shrink-0">
             <div class="flex items-center justify-between gap-2">
-              <span class="text-xs font-bold text-slate-800 dark:text-slate-100">Google Gemini API Key</span>
+              <span class="text-xs font-bold text-slate-800 dark:text-slate-100">Admin API Key Override (Optional)</span>
               <a
                 href="https://aistudio.google.com/apikey"
                 target="_blank"
                 rel="noopener noreferrer"
                 class="text-[11px] font-bold text-emerald-700 dark:text-emerald-400 hover:underline"
               >
-                Get free API key
+                Get key
               </a>
             </div>
             <div class="flex items-center gap-2">
@@ -195,8 +196,8 @@ export class AiCompanion {
                 <input
                   id="ai-api-key-input"
                   type="${this.showKey ? "text" : "password"}"
-                  value="${escapeHtml(currentKey)}"
-                  placeholder="Paste your Gemini API key (AIza...)"
+                  value="${escapeHtml(customKey)}"
+                  placeholder="Leave blank to use built-in default"
                   autocomplete="off"
                   class="w-full px-3 py-2 pr-9 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:border-emerald-500"
                 />
@@ -213,18 +214,18 @@ export class AiCompanion {
                 Save
               </button>
               ${
-                hasKey
-                  ? `<button id="ai-clear-key-btn" type="button" class="px-2.5 py-2 rounded-xl bg-slate-200 dark:bg-slate-700 hover:bg-red-100 dark:hover:bg-red-950/60 text-slate-700 dark:text-slate-200 text-xs font-bold transition">Clear</button>`
+                hasCustomKey
+                  ? `<button id="ai-clear-key-btn" type="button" class="px-2.5 py-2 rounded-xl bg-slate-200 dark:bg-slate-700 hover:bg-red-100 dark:hover:bg-red-950/60 text-slate-700 dark:text-slate-200 text-xs font-bold transition">Reset</button>`
                   : ""
               }
             </div>
             <p class="text-[10px] text-slate-500 dark:text-slate-400">
-              Stored locally in your browser's LocalStorage and sent directly to Google's Gemini API.
+              Built-in offline Islamic answers and default key work automatically. Only set this if an admin wants a custom key.
             </p>
           </div>
 
-          <!-- Error Banner -->
-          <div id="ai-error-banner" class="hidden px-4 py-2 bg-red-50 dark:bg-red-950/50 border-b border-red-200 dark:border-red-900 text-red-700 dark:text-red-300 text-xs font-semibold shrink-0"></div>
+          <!-- Optional Subtle Validation Banner (for admin key input only) -->
+          <div id="ai-error-banner" class="hidden px-4 py-2 bg-amber-50 dark:bg-amber-950/40 border-b border-amber-200 dark:border-amber-900 text-amber-800 dark:text-amber-300 text-xs font-semibold shrink-0"></div>
 
           <!-- Chat Messages Feed -->
           <div id="ai-messages-feed" class="flex-1 overflow-y-auto p-4 space-y-3">
@@ -237,7 +238,7 @@ export class AiCompanion {
               id="ai-chat-input"
               type="text"
               maxlength="1500"
-              placeholder="Ask about Islam, Duas, or reminders..."
+              placeholder="Ask in English or Malayalam..."
               ${this.isSending ? "disabled" : ""}
               class="flex-1 px-3.5 py-2.5 rounded-2xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:border-emerald-500 disabled:opacity-60"
             />
@@ -281,16 +282,23 @@ export class AiCompanion {
     const cleanPrompt = sanitizeMultilineText(rawPrompt, 1500);
     if (!cleanPrompt) return;
 
-    if (!AiService.hasApiKey()) {
-      this.isSettingsOpen = true;
-      this.render();
-      this.showError("Please paste and save your Google Gemini API key first.");
-      return;
-    }
+    this.showError("");
 
     const userMsg = { role: "user", text: cleanPrompt, timestamp: Date.now() };
     const priorHistory = [...this.messages];
     this.messages.push(userMsg);
+
+    // 1. Instant 0ms offline match: render user + answer immediately without spinner or network call
+    const instantReply = AiService.getOfflineResponse(cleanPrompt);
+    if (instantReply) {
+      this.messages.push({ role: "model", text: instantReply, timestamp: Date.now() });
+      Storage.saveAiChatHistory(this.messages);
+      this.isSending = false;
+      this.render();
+      return;
+    }
+
+    // 2. Fast online fallback with graceful Islamic guidance if offline/slow
     Storage.saveAiChatHistory(this.messages);
     this.isSending = true;
     this.render();
@@ -299,12 +307,16 @@ export class AiCompanion {
       const reply = await AiService.askIslamicCompanion(cleanPrompt, priorHistory);
       this.messages.push({ role: "model", text: reply, timestamp: Date.now() });
       Storage.saveAiChatHistory(this.messages);
+    } catch {
+      this.messages.push({
+        role: "model",
+        text: "I am unable to reach the online service right now. Please try again in a moment, or ask about Duas, Adhkar, Istighfar, Prayer steps, or Salawat for instant offline guidance.",
+        timestamp: Date.now()
+      });
+      Storage.saveAiChatHistory(this.messages);
+    } finally {
       this.isSending = false;
       this.render();
-    } catch (err) {
-      this.isSending = false;
-      this.render();
-      this.showError(err?.message || "Failed to reach Gemini AI. Please try again.");
     }
   }
 
@@ -341,19 +353,20 @@ export class AiCompanion {
       const input = this.root.querySelector("#ai-api-key-input");
       const key = (input?.value || "").trim();
       if (!key) {
-        this.showError("Please enter a valid Gemini API key.");
+        this.showError("Enter a custom API key, or close this panel to use the built-in default.");
         return;
       }
       AiService.setApiKey(key);
       this.isSettingsOpen = false;
       this.render();
-      this.app?.showToast?.("Gemini API key saved locally.");
+      this.app?.showToast?.("Custom API key saved.");
     });
 
     this.root.querySelector("#ai-clear-key-btn")?.addEventListener("click", () => {
       AiService.clearApiKey();
+      this.isSettingsOpen = false;
       this.render();
-      this.app?.showToast?.("Gemini API key removed.");
+      this.app?.showToast?.("Reverted to built-in default key.");
     });
 
     this.root.querySelector("#ai-clear-chat-btn")?.addEventListener("click", () => {
